@@ -1,0 +1,417 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/aymanbagabas/go-udiff"
+	"github.com/charmbracelet/x/term"
+)
+
+var (
+	buildVersion = "0.1.0+dev"
+	buildHash    = "unknown"
+)
+
+const usage = `Usage: nwall [command]
+
+  nwall                 Open the firewall screen
+  nwall status          Show active firewall and network state
+  nwall open PORT       Open a port (PORT/tcp or PORT/udp)
+  nwall nat LAN WAN     Enable IPv4 NAT from LAN to WAN
+  nwall ipv6 off|on     Change the kernel IPv6 setting
+  nwall confirm         Confirm a pending apply
+  nwall lock            Temporarily block inbound connections
+  nwall flush           Unload nwall's active rules
+  nwall init            Load the saved Debian boot rules
+  nwall install         Install the binary in /usr/local/bin
+  nwall --version       Print the build version
+`
+
+func main() {
+	if err := dispatch(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func dispatch(args []string) error {
+	if len(args) == 1 {
+		switch args[0] {
+		case "version", "--version":
+			fmt.Printf("%s (%s)\n", buildVersion, buildHash)
+			return nil
+		case "help", "-h", "--help":
+			fmt.Print(usage)
+			return nil
+		}
+	}
+	if os.Geteuid() != 0 {
+		return errors.New("run nwall with sudo")
+	}
+	if err := checkPlatform(); err != nil {
+		return err
+	}
+	if len(args) == 2 && args[0] == "__rollback" {
+		return rollback(args[1])
+	}
+	if len(args) > 0 && args[0] == "install" {
+		if len(args) != 1 {
+			return errors.New("usage: nwall install")
+		}
+		return install()
+	}
+	admin, err := activeSSH()
+	if err != nil {
+		return err
+	}
+	if len(args) == 0 {
+		_, err := tea.NewProgram(newUI(admin)).Run()
+		return err
+	}
+	command, parameters := args[0], args[1:]
+	switch command {
+	case "status", "flush", "init", "lock", "confirm":
+		if len(parameters) != 0 {
+			return fmt.Errorf("usage: nwall %s", command)
+		}
+		fmt.Println(sessionText(admin))
+		return runCommand(command, admin)
+	case "open", "nat", "ipv6":
+		return planCommand(command, parameters, admin)
+	default:
+		return fmt.Errorf("unknown command %q. See nwall --help", command)
+	}
+}
+
+func runCommand(command string, admin *sshSession) error {
+	var err error
+	switch command {
+	case "status":
+		return status()
+	case "confirm":
+		err = confirmApply(admin)
+		if err == nil {
+			fmt.Println("Applied and saved for boot.")
+		}
+	case "flush":
+		err = flush()
+		if err == nil {
+			fmt.Println("The host is now unprotected by nwall. Run nwall init to reload the saved rules.")
+		}
+	case "init":
+		err = initialize()
+		if err == nil {
+			fmt.Println("Saved firewall state loaded.")
+		}
+	case "lock":
+		err = temporaryLock(admin)
+		if err == nil {
+			fmt.Println("Firewall locked until nwall init or reboot.")
+		}
+	}
+	return err
+}
+
+func sessionText(admin *sshSession) string {
+	if admin == nil {
+		return "No SSH session detected."
+	}
+	return fmt.Sprintf("SSH session from %s.", admin.Peer.Addr())
+}
+
+func status() error {
+	view, err := inspect()
+	if err != nil {
+		return err
+	}
+	fmt.Println(view.Host)
+	fmt.Println(view.FirewallStatus)
+	fmt.Printf("IPv6 in the kernel: %s\n", onOff(view.IPv6))
+	fmt.Printf("IPv4 forwarding in the kernel: %s\n", onOff(view.Forwarding))
+	if view.Pending != nil {
+		fmt.Printf("Apply pending · %ds remaining\n", remaining(view.Pending))
+	}
+	if view.Ports.Docker != "" {
+		fmt.Println("Docker firewall mode:", view.Ports.Docker)
+	}
+	if view.Ports.Error != "" {
+		fmt.Println(view.Ports.Error)
+	}
+	for _, l := range view.Ports.Listeners {
+		fmt.Printf("%s  %s  %s  %s\n", l.Port, l.Addr, l.Owner, l.Access)
+	}
+	fmt.Println("Host firewall view. Upstream reachability is unknown.")
+	return nil
+}
+
+func readFirewall(admin *sshSession) (firewall, error) {
+	file, err := readFile(configPath)
+	if err != nil {
+		return firewall{}, err
+	}
+	_, f, _, err := splitConfig(file.Data)
+	if err != nil {
+		return firewall{}, err
+	}
+	if f == nil {
+		return defaults(detectedSSHPort(admin)), nil
+	}
+	return *f, nil
+}
+
+func planCommand(command string, args []string, admin *sshSession) error {
+	f, err := readFirewall(admin)
+	if err != nil {
+		return err
+	}
+	var ipv6 *bool
+	summary := ""
+	switch command {
+	case "open":
+		if len(args) != 1 {
+			return errors.New("usage: nwall open PORT")
+		}
+		p, err := parsePort(args[0])
+		if err != nil {
+			return err
+		}
+		for _, x := range f.Ports {
+			if x == p {
+				fmt.Printf("%s is already listed in the saved open ports.\n", p)
+				return nil
+			}
+		}
+		f.Ports = append(f.Ports, p)
+		summary = "Open " + p.String()
+	case "nat":
+		if len(args) != 2 {
+			return errors.New("usage: nwall nat LAN WAN")
+		}
+		f.NAT = natPair{args[0], args[1]}
+		summary = "Enable NAT from " + args[0] + " to " + args[1]
+	case "ipv6":
+		if len(args) != 1 || args[0] != "off" && args[0] != "on" {
+			return errors.New("usage: nwall ipv6 off|on")
+		}
+		disabled := args[0] == "off"
+		ipv6 = &disabled
+		summary = "Turn IPv6 " + args[0]
+	}
+	p, err := newPlan(&f, ipv6, nil, summary)
+	if err != nil {
+		return err
+	}
+	fmt.Println(sessionText(admin))
+	reader := bufio.NewReader(os.Stdin)
+	fmt.Println(summary)
+	for _, change := range p.Changes {
+		fmt.Println("  " + change)
+	}
+	for {
+		fmt.Print("Apply [y], view nft diff [d], or cancel [Enter]? ")
+		answer, err := answer(reader)
+		if err != nil {
+			return err
+		}
+		switch answer {
+		case "d":
+			fmt.Print(configDiff(p.Before[configPath].Data, p.After[configPath].Data))
+			continue
+		case "y":
+		default:
+			return nil
+		}
+		break
+	}
+	state, err := startApply(p, admin)
+	if err != nil {
+		return err
+	}
+	if state.RequiresSSH {
+		fmt.Println("Applied temporarily. Open a new SSH login within 60 seconds and run sudo nwall confirm there.")
+		return nil
+	}
+	fmt.Print("Keep the change [y] within 60 seconds, or let it roll back [Enter]? ")
+	value, err := answer(reader)
+	if err != nil || value != "y" {
+		fmt.Println("The change will roll back automatically.")
+		return err
+	}
+	if err := confirmApply(admin); err != nil {
+		return err
+	}
+	fmt.Println("Applied and saved for boot.")
+	return nil
+}
+
+func answer(r *bufio.Reader) (string, error) {
+	value, err := r.ReadString('\n')
+	if errors.Is(err, io.EOF) && value != "" {
+		err = nil
+	}
+	if errors.Is(err, io.EOF) {
+		return "", nil
+	}
+	return strings.ToLower(strings.TrimSpace(value)), err
+}
+
+func install() error {
+	if !term.IsTerminal(os.Stdin.Fd()) {
+		return errors.New("nwall install needs an interactive terminal")
+	}
+	const target = "/usr/local/bin/nwall"
+	if _, err := run(nil, "nft", "--version"); err != nil {
+		return errors.New("install Debian's nftables package before deploying nwall")
+	}
+	binary, err := os.ReadFile("/proc/self/exe")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("nwall %s (%s)\nInstall the binary to %s.\n", buildVersion, buildHash, target)
+	fmt.Print("Deploy [y/N]? ")
+	choice, err := answer(bufio.NewReader(os.Stdin))
+	if err != nil || choice != "y" {
+		return err
+	}
+	if err := atomicFile(target, binary, 0755); err != nil {
+		return err
+	}
+	fmt.Println("Installed", target)
+	return nil
+}
+
+func removeRescueRule() error {
+	items, err := nftRules()
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		if r := item.Rule; r != nil && r.Family == "inet" && r.Table == "nwall" &&
+			r.Chain == "input" && r.Comment == "nwall current SSH session" {
+			_, err := run(nil, "nft", "delete", "rule", "inet", "nwall", "input", "handle", fmt.Sprint(r.Handle))
+			return err
+		}
+	}
+	return nil
+}
+
+func flush() error {
+	return locked(func() error {
+		if err := noPending(); err != nil {
+			return err
+		}
+		cfg, err := readFile(configPath)
+		if err != nil {
+			return err
+		}
+		if _, err := ownedLive(cfg.Data); err != nil {
+			return err
+		}
+		return nftReplace(nil)
+	})
+}
+
+func initialize() error {
+	return locked(func() error {
+		if err := noPending(); err != nil {
+			return err
+		}
+		cfg, err := readFile(configPath)
+		if err != nil {
+			return err
+		}
+		live, err := ownedLive(cfg.Data)
+		if err != nil {
+			return err
+		}
+		_, _, owned, err := splitConfig(cfg.Data)
+		if err != nil {
+			return err
+		}
+		if !owned && isLocked(live) {
+			// A temporary lock can precede adoption of the boot file. At
+			// that point there are no saved nwall rules to reinstate.
+			return nftReplace(nil)
+		}
+		if _, err := sanitizeConfig(cfg.Data, false); err != nil {
+			return err
+		}
+		_, err = run(nil, "nft", "-f", configPath)
+		return err
+	})
+}
+
+func temporaryLock(admin *sshSession) error {
+	return locked(func() error {
+		if err := noPending(); err != nil {
+			return err
+		}
+		before, err := currentFiles()
+		if err != nil {
+			return err
+		}
+		if _, err := ownedLive(before[configPath].Data); err != nil {
+			return err
+		}
+		if _, err := keepOriginal(before, nil); err != nil {
+			return err
+		}
+		var rules strings.Builder
+		rules.WriteString(tableReset + "table inet nwall {\n")
+		rules.WriteString("  chain lock_ingress {\n    type filter hook prerouting priority -150; policy accept;\n")
+		rules.WriteString("    iifname \"lo\" accept\n")
+		if admin != nil {
+			fmt.Fprintf(&rules, "    %s ct state established accept\n", admin.inputMatch())
+		}
+		rules.WriteString("    ct direction reply ct state established,related accept\n")
+		rules.WriteString("    meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n")
+		rules.WriteString("    fib daddr type local drop comment \"nwall temporary lock\"\n  }\n")
+		rules.WriteString("  chain output { type filter hook output priority filter; policy accept; }\n}\n")
+		_, err = run([]byte(rules.String()), "nft", "-f", "-")
+		return err
+	})
+}
+
+func sourceName(source netip.Prefix) string {
+	if source.IsValid() {
+		return source.String()
+	}
+	return "any source"
+}
+
+func portsText(ports []port) string {
+	if len(ports) == 0 {
+		return "none"
+	}
+	var values []string
+	for _, p := range ports {
+		values = append(values, p.String())
+	}
+	return strings.Join(values, ", ")
+}
+
+func forwardsText(forwards []portForward) string {
+	if len(forwards) == 0 {
+		return "none"
+	}
+	var values []string
+	for _, f := range forwards {
+		values = append(values, f.Listen.String()+" → "+f.Target.String())
+	}
+	return strings.Join(values, ", ")
+}
+
+func configDiff(before, after []byte) string {
+	diff := udiff.Unified("current nftables.conf", "proposed nftables.conf", string(before), string(after))
+	if diff == "" {
+		return "The nftables file is unchanged.\n"
+	}
+	return diff
+}
