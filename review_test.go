@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
@@ -50,19 +51,85 @@ func TestRecoveryCommandsAllowUncertainSSH(t *testing.T) {
 			t.Errorf("%s refused a recovery operation on uncertain SSH detection", command)
 		}
 	}
-	if sshSessionText(nil, errors.New("unverified transport")) != "SSH session could not be verified." {
+	if sshSessionText(loginSession{}, errors.New("unverified transport")) != "SSH session could not be verified." {
 		t.Fatal("uncertainty was reported as a verified console")
 	}
 }
 
-func TestLockWithoutSessionPreservesEstablishedSSH(t *testing.T) {
+func TestLockPreservesEstablishedSSH(t *testing.T) {
 	ports := socketActivatedSSHPorts("Listen=[::]:2222 (Stream) 127.0.0.1:3333 (Stream)\nActiveState=active\n",
 		map[string]uint16{"listener": 2222})
-	rules := string(lockRules(nil, append(ports, 22, 22)))
+	rules := string(lockRules(append(ports, 22, 22)))
 	rescue := "tcp dport { 22, 2222 } ct direction original ct state established accept"
 	if !strings.Contains(rules, rescue) || strings.Contains(rules, "3333") ||
 		strings.Index(rules, rescue) > strings.Index(rules, "fib daddr type local drop") {
 		t.Fatalf("lock lost or opened SSH connections:\n%s", rules)
+	}
+}
+
+func TestLogindRemoteLoginRequiresFreshSSH(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	probe := []byte(`#!/bin/sh
+test "$*" = "show-session self --property=Remote --value" || exit 2
+test "$NWALL_TEST_REMOTE" != unavailable || exit 1
+printf '%s\n' "$NWALL_TEST_REMOTE"
+`)
+	if err := os.WriteFile(filepath.Join(dir, "loginctl"), probe, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := defaults(22)
+	next := old
+	next.Ports = []port{{"tcp", 2222}}
+	sshPorts := []uint16{22, 2222}
+	for _, status := range []string{"yes", "no", "unavailable"} {
+		t.Run(status, func(t *testing.T) {
+			t.Setenv("NWALL_TEST_REMOTE", status)
+			login, err := loginAfterProcessCheck(nil, nil)
+			isRemote := status == "yes"
+			if err != nil || login.ssh != nil || login.remote != isRemote ||
+				login.requiresSSH(&old, &next, sshPorts, false) != isRemote ||
+				login.requiresSSH(&old, &old, sshPorts, false) {
+				t.Fatalf("logind status %s: login=%+v, err=%v", status, login, err)
+			}
+			p := &pending{RequiresSSH: login.requiresSSH(&old, &next, sshPorts, false), ReadyTicks: 100}
+			if canConfirm(p, nil) == isRemote {
+				t.Fatal("local confirmation does not match the login origin")
+			}
+		})
+	}
+
+	fresh := sshSession{Local: netip.MustParseAddrPort("192.0.2.1:2222"),
+		Peer: netip.MustParseAddrPort("192.0.2.2:40000"), Started: 101, Inode: "new"}
+	p := &pending{RequiresSSH: true, ReadyTicks: 100}
+	if !canConfirm(p, &fresh) || strings.Contains(confirmationNotice(p, &fresh), "SSH was not tested") {
+		t.Fatal("fresh SSH login did not confirm the remote apply")
+	}
+	stale, loopback := fresh, fresh
+	stale.Started = p.ReadyTicks
+	loopback.Peer = netip.MustParseAddrPort("127.0.0.1:40000")
+	if canConfirm(p, &stale) || canConfirm(p, &loopback) || canConfirm(p, nil) {
+		t.Fatal("a stale, loopback, or unverified login confirmed the remote apply")
+	}
+
+	t.Setenv("NWALL_TEST_REMOTE", "no")
+	direct, err := loginAfterProcessCheck(&fresh, nil)
+	if err != nil || direct.ssh != &fresh || !direct.remote {
+		t.Fatalf("logind overrode a detected SSH session: %+v, %v", direct, err)
+	}
+	t.Setenv("NWALL_TEST_REMOTE", "yes")
+	uncertain := errors.New("uncertain SSH transport")
+	if _, err := loginAfterProcessCheck(nil, uncertain); !errors.Is(err, uncertain) {
+		t.Fatalf("logind overrode an SSH verification error: %v", err)
+	}
+}
+
+func TestSelectedPortKeepsVerdictColor(t *testing.T) {
+	for _, access := range []string{"Allowed by host firewall", "Blocked", "Local only", "Conditional host access"} {
+		palette := listenerColor(listener{Access: access})
+		if got, want := highlighted(access, true, palette), color(palette, "› "+access); got != want {
+			t.Errorf("%s selected style = %q, want %q", access, got, want)
+		}
 	}
 }
 
@@ -134,28 +201,17 @@ func TestTouchesSSHIncludesActualListenersAndForwards(t *testing.T) {
 	}
 }
 
-func TestLegacyBlockCanBeReadButIPv6ForwardCannotBeLoaded(t *testing.T) {
+func TestIPv6ForwardingStaysOff(t *testing.T) {
 	f := defaults(22)
 	f.NAT = natPair{"lan0", "wan0"}
-	f.Forwards = []portForward{reviewForward("tcp", 8443, "192.0.2.3:443")}
-	oldBlock, err := managedBlock(&f, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, script, err := initializationRules(oldBlock)
-	if err != nil || !bytes.Contains(script, []byte(`meta nfproto ipv4 iifname "wan0" oifname "lan0" ct state new drop`)) {
-		t.Fatalf("legacy IPv4 rules did not reload with an IPv4-only forwarding filter: %v\n%s", err, script)
-	}
 	f.Forwards = []portForward{reviewForward("tcp", 8443, "[2001:db8::2]:443")}
-	oldBlock, err = managedBlock(&f, true)
+	settings, err := json.Marshal(f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, parsed, owned, err := splitConfig(oldBlock); err != nil || !owned || parsed == nil {
-		t.Fatalf("legacy block must still be readable to remove its IPv6 forward: %v", err)
-	}
-	if _, _, err := initializationRules(oldBlock); err == nil || !strings.Contains(err.Error(), "IPv4") {
-		t.Fatalf("legacy IPv6 forward was enabled: %v", err)
+	block := sealBlock("# nwall " + string(settings) + "\n" + tableReset)
+	if _, _, err := initializationRules(block); err == nil || !strings.Contains(err.Error(), "IPv4") {
+		t.Fatalf("init accepted an IPv6 forward: %v", err)
 	}
 	key := ipv6Conf + "all/forwarding"
 	oldFile := savedFile{true, 0644, []byte("net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n")}

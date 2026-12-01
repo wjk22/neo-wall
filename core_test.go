@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -40,6 +42,52 @@ func TestManagedConfigAndOriginal(t *testing.T) {
 	cfg = bytes.Replace(cfg, []byte("iifname \"lo\""), []byte("iifname \"wrong\""), 1)
 	if _, _, _, err := splitConfig(cfg); err == nil {
 		t.Fatal("manual edits inside the managed block disappeared")
+	}
+}
+
+func TestManagedBlockDigest(t *testing.T) {
+	f := defaults(22)
+	block, err := managed(&f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, rest, _ := bytes.Cut(block, []byte("\n"))
+	body := rest[:len(rest)-len(blockEnd)]
+	if want := fmt.Sprintf("# BEGIN NWALL sha256=%x", sha256.Sum256(body)); string(marker) != want {
+		t.Fatalf("begin marker = %q, want %q", marker, want)
+	}
+	for name, edited := range map[string][]byte{
+		"settings": bytes.Replace(block, []byte(`"SSHPort":22`), []byte(`"SSHPort":2222`), 1),
+		"rules":    bytes.Replace(block, []byte(`iifname "lo"`), []byte(`iifname "eth0"`), 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, err := splitConfig(edited)
+			if err == nil || !strings.Contains(err.Error(), "was edited") {
+				t.Fatalf("edited body was accepted: %v", err)
+			}
+		})
+	}
+
+	// A past renderer can emit different bytes for the same settings.
+	olderBody := string(bytes.Replace(body, []byte("table inet nwall {\n"), []byte("table inet nwall {\n\t# Older render\n"), 1))
+	foreign := []byte("# local rules\n")
+	oldBlock := sealBlock(olderBody)
+	config := activeConfig(foreign, oldBlock)
+	config = append(config, []byte("# trailing foreign comment\n")...)
+	gotForeign, got, owned, err := splitConfig(config)
+	if err != nil || !owned || got == nil || got.SSHPort != f.SSHPort ||
+		string(gotForeign) != "# local rules\n# trailing foreign comment\n" {
+		t.Fatalf("past render failed to load: %q, %+v, owned=%t, err=%v", gotForeign, got, owned, err)
+	}
+	if _, _, _, err := splitConfig([]byte(blockStart + "\n" + olderBody + blockEnd)); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("unsealed block was accepted: %v", err)
+	}
+	empty, err := managed(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, got, owned, err := splitConfig(empty); err != nil || !owned || got != nil {
+		t.Fatalf("sealed empty block: %+v, owned=%t, err=%v", got, owned, err)
 	}
 }
 
@@ -107,7 +155,8 @@ func TestNamespaceRules(t *testing.T) {
 		{port{"udp", 5343}, netip.MustParseAddrPort("192.0.2.11:443")},
 	}
 	f.NAT = natPair{"lan0", "wan0"}
-	path := t.TempDir() + "/test.nft"
+	dir := t.TempDir()
+	path := dir + "/test.nft"
 	block, err := managed(&f)
 	if err != nil {
 		t.Fatal(err)
@@ -120,24 +169,46 @@ func TestNamespaceRules(t *testing.T) {
 	if err := os.WriteFile(path, rules, 0600); err != nil {
 		t.Fatal(err)
 	}
+	lock := dir + "/lock.nft"
+	if err := os.WriteFile(lock, lockRules([]uint16{22, 2222}), 0600); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command("unshare", "-Urn", "sh", "-euc", `
 		nft add table ip unrelated
 		nft add table ip docker-bridges
 		nft add chain ip docker-bridges sentinel
 		nft add table inet fail2ban
+		nft -f "$2"
+		nft list chain inet nwall lock_ingress >/dev/null
 		nft -f "$1"
 		nft -f "$1"
 		nft list table ip unrelated >/dev/null
 		nft list chain ip docker-bridges sentinel >/dev/null
 		nft list table inet fail2ban >/dev/null
+		before=$(nft -a list table inet nwall)
+		nft -f "$2"
+		nft -f "$2"
+		test "$(nft list chain inet nwall lock_ingress | grep -c 'nwall temporary lock')" -eq 1
+		nft flush chain inet nwall lock_ingress
+		nft delete chain inet nwall lock_ingress
+		after=$(nft -a list table inet nwall)
+		if test "$after" != "$before"; then
+			printf 'Lock changed existing rules or handles:\n%s\nAfter lock:\n%s\n' "$before" "$after" >&2
+			exit 1
+		fi
+		nft -f "$2"
+		nft -f "$1"
+		test "$(nft list table inet nwall | grep -c lock_ingress)" -eq 0
 		nft list table inet nwall
-	`, "nwall-test", path)
+	`, "nwall-test", path, lock)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("isolated reload: %v\n%s", err, out)
 	}
-	if !bytes.Contains(out, []byte("ct original proto-dst 8443 accept")) {
-		t.Fatalf("explicit forward exception missing: %s", out)
+	for _, rule := range []string{"ct original proto-dst 8443 accept", "ct state new drop", "masquerade"} {
+		if !bytes.Contains(out, []byte(rule)) {
+			t.Fatalf("missing NAT rule %q: %s", rule, out)
+		}
 	}
 }
 
@@ -163,7 +234,7 @@ func TestSSHConfirmationRequiresNewTransport(t *testing.T) {
 			t.Errorf("a fresh loopback connection from %s can confirm", peer)
 		}
 	}
-	if canConfirm(&pending{}, &next) || !canConfirm(&pending{RequiresSSH: true}, nil) ||
+	if canConfirm(&pending{}, &next) || !canConfirm(&pending{}, nil) ||
 		!strings.Contains(confirmationNotice(&pending{}, nil), "SSH was not tested") {
 		t.Fatal("console confirmation or its SSH notice is wrong")
 	}

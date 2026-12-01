@@ -1,5 +1,6 @@
 VERSION := $(shell cat VERSION)
-REVISION := $(shell git rev-list --count HEAD)
+VERSION_BASE := $(shell git log -1 --format=%H -- VERSION)
+REVISION := $(shell count=$$(git rev-list --count --ancestry-path $(VERSION_BASE)..HEAD) && expr "$$count" + 1)
 HASH := $(shell git rev-parse --short HEAD)
 
 .PHONY: build test

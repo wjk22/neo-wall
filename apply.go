@@ -90,7 +90,7 @@ func bootClock() (int64, error) {
 	return ts.Nano(), nil
 }
 
-func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, admin *sshSession) (plan, error) {
+func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, login loginSession) (plan, error) {
 	p := plan{Firewall: f, IPv6: disable, Restore: restore, Summary: summary}
 	before, err := currentFiles()
 	if err != nil {
@@ -132,12 +132,12 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, 
 		}
 	}
 	needsSSH := false
-	if admin != nil {
-		ports, err := protectingSSHPorts(admin)
+	if login.remote {
+		ports, err := protectingSSHPorts(login.ssh)
 		if err != nil {
 			return p, err
 		}
-		needsSSH = sshChanged(cfg.previous, p.Firewall, ports)
+		needsSSH = login.requiresSSH(cfg.previous, p.Firewall, ports, false)
 	}
 	p.Changes = append(p.Changes, firewallChanges(cfg.previous, p.Firewall)...)
 	if p.BootBefore != p.BootAfter {
@@ -241,6 +241,10 @@ func sshChanged(old, next *firewall, sshPorts []uint16) bool {
 	}
 }
 
+func (login loginSession) requiresSSH(previous, next *firewall, sshPorts []uint16, inactive bool) bool {
+	return login.remote && (sshChanged(previous, next, sshPorts) || inactive && next != nil && next.Deny)
+}
+
 func firewallChanges(old, next *firewall) []string {
 	if next == nil {
 		return []string{"Remove nwall's active firewall rules"}
@@ -313,7 +317,7 @@ func proposedTuning(p plan, before tuning, original historyEntry, docker bool) (
 	return next, nil
 }
 
-func startApply(p plan, admin *sshSession) (*pending, error) {
+func startApply(p plan, login loginSession) (*pending, error) {
 	var out *pending
 	err := locked(func() error {
 		if err := noPending(); err != nil {
@@ -343,8 +347,8 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 			return err
 		}
 		var sshPorts []uint16
-		if admin != nil || p.Firewall != nil && len(p.Firewall.Forwards) > 0 {
-			sshPorts, err = protectingSSHPorts(admin)
+		if login.remote || p.Firewall != nil && len(p.Firewall.Forwards) > 0 {
+			sshPorts, err = protectingSSHPorts(login.ssh)
 			if err != nil {
 				return err
 			}
@@ -354,7 +358,7 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 		}
 		runtime := tableReset
 		if p.Firewall != nil {
-			runtime = p.Firewall.render(admin)
+			runtime = p.Firewall.render(login.ssh)
 		}
 		check := []byte(runtime)
 		if p.Restore == nil {
@@ -377,7 +381,7 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 		}
 		disablingIPv6 := ipv6Disabling(kernel, target)
 		if disablingIPv6 {
-			if admin != nil && admin.Peer.Addr().Is6() {
+			if login.ssh != nil && login.ssh.Peer.Addr().Is6() {
 				return errors.New("use an IPv4 SSH login or the local console before disabling IPv6")
 			}
 			if err := checkIPv6Off(); err != nil {
@@ -393,9 +397,9 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 			return errors.New("nftables.service enablement changed since the preview. Refresh and try again")
 		}
 		stamp := time.Now().UTC()
-		state := &pending{ID: stamp.Format(versionTime), RequiresSSH: admin != nil &&
-			(sshChanged(previous, p.Firewall, sshPorts) || p.Firewall != nil && p.Firewall.Deny && (len(live) == 0 || isLocked(live))),
-			Before: now, After: p.After, OldRules: live, OldTuning: oldTuning, Session: admin,
+		state := &pending{ID: stamp.Format(versionTime),
+			RequiresSSH: login.requiresSSH(previous, p.Firewall, sshPorts, len(live) == 0 || isLocked(live)),
+			Before:      now, After: p.After, OldRules: live, OldTuning: oldTuning, Session: login.ssh,
 			BootBefore: p.BootBefore, BootAfter: p.BootAfter}
 		if err := writeHistory(historyEntry{ID: state.ID, Time: stamp, User: realUser(),
 			Summary: p.Summary, Status: "pending", Files: p.After, BootEnabled: &p.BootAfter, Tuning: target}); err != nil {
@@ -569,7 +573,7 @@ func confirmApply(admin *sshSession) (string, error) {
 }
 
 func confirmationNotice(p *pending, admin *sshSession) string {
-	if p.Session == nil || admin == nil {
+	if admin == nil || p.Session == nil && !p.RequiresSSH {
 		return "Applied and saved for boot. SSH was not tested."
 	}
 	return "Applied and saved for boot."
@@ -579,8 +583,8 @@ func canConfirm(p *pending, admin *sshSession) bool {
 	if admin != nil && (admin.Peer.Addr().Unmap().IsLoopback() || admin.Local.Addr().Unmap().IsLoopback()) {
 		return false
 	}
-	return p.Session == nil || !p.RequiresSSH ||
-		admin != nil && p.ReadyTicks != 0 && admin.Started > p.ReadyTicks && !p.Session.same(*admin)
+	return !p.RequiresSSH || admin != nil && p.ReadyTicks != 0 && admin.Started > p.ReadyTicks &&
+		(p.Session == nil || !p.Session.same(*admin))
 }
 
 func rollback(id string) error {

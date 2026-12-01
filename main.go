@@ -68,9 +68,9 @@ func dispatch(args []string) error {
 		}
 		return install()
 	}
-	admin, sshErr := activeSSH()
+	login, sshErr := activeLogin()
 	if len(args) == 0 {
-		_, err := tea.NewProgram(newUI(admin, sshErr)).Run()
+		_, err := tea.NewProgram(newUI(login, sshErr)).Run()
 		return err
 	}
 	command, parameters := args[0], args[1:]
@@ -82,10 +82,10 @@ func dispatch(args []string) error {
 		if len(parameters) != 0 {
 			return fmt.Errorf("usage: nwall %s", command)
 		}
-		fmt.Println(sshSessionText(admin, sshErr))
-		return runCommand(command, admin)
+		fmt.Println(sshSessionText(login, sshErr))
+		return runCommand(command, login.ssh)
 	case "open", "nat", "ipv6":
-		return planCommand(command, parameters, admin)
+		return planCommand(command, parameters, login)
 	default:
 		return fmt.Errorf("unknown command %q. See nwall --help", command)
 	}
@@ -129,18 +129,17 @@ func runCommand(command string, admin *sshSession) error {
 	return err
 }
 
-func sessionText(admin *sshSession) string {
-	if admin == nil {
+func sshSessionText(login loginSession, err error) string {
+	switch {
+	case err != nil:
+		return "SSH session could not be verified."
+	case login.ssh != nil:
+		return fmt.Sprintf("SSH session from %s.", login.ssh.Peer.Addr())
+	case login.remote:
+		return "Remote login detected by logind."
+	default:
 		return "No SSH session detected."
 	}
-	return fmt.Sprintf("SSH session from %s.", admin.Peer.Addr())
-}
-
-func sshSessionText(admin *sshSession, err error) string {
-	if err != nil {
-		return "SSH session could not be verified."
-	}
-	return sessionText(admin)
 }
 
 func status() error {
@@ -183,8 +182,8 @@ func readFirewall(admin *sshSession) (firewall, error) {
 	return *f, nil
 }
 
-func planCommand(command string, args []string, admin *sshSession) error {
-	f, err := readFirewall(admin)
+func planCommand(command string, args []string, login loginSession) error {
+	f, err := readFirewall(login.ssh)
 	if err != nil {
 		return err
 	}
@@ -221,11 +220,11 @@ func planCommand(command string, args []string, admin *sshSession) error {
 		ipv6 = &disabled
 		summary = "Turn IPv6 " + args[0]
 	}
-	p, err := newPlan(&f, ipv6, nil, summary, admin)
+	p, err := newPlan(&f, ipv6, nil, summary, login)
 	if err != nil {
 		return err
 	}
-	fmt.Println(sessionText(admin))
+	fmt.Println(sshSessionText(login, nil))
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Println(summary)
 	for _, change := range p.Changes {
@@ -247,7 +246,7 @@ func planCommand(command string, args []string, admin *sshSession) error {
 		}
 		break
 	}
-	state, err := startApply(p, admin)
+	state, err := startApply(p, login)
 	if err != nil {
 		return err
 	}
@@ -261,7 +260,7 @@ func planCommand(command string, args []string, admin *sshSession) error {
 		fmt.Println("The change will roll back automatically.")
 		return err
 	}
-	notice, err := confirmApply(admin)
+	notice, err := confirmApply(login.ssh)
 	if err != nil {
 		return err
 	}
@@ -399,36 +398,32 @@ func temporaryLock(admin *sshSession) error {
 		if _, err := keepOriginal(before, nil); err != nil {
 			return err
 		}
-		var sshPorts []uint16
-		if admin == nil {
-			sshPorts, err = sshListeningPorts()
-			if err != nil {
-				return err
-			}
+		sshPorts, err := protectingSSHPorts(admin)
+		if err != nil {
+			return err
 		}
-		_, err = run(lockRules(admin, sshPorts), "nft", "-f", "-")
+		_, err = run(lockRules(sshPorts), "nft", "-f", "-")
 		return err
 	})
 }
 
-func lockRules(admin *sshSession, sshPorts []uint16) []byte {
+func lockRules(sshPorts []uint16) []byte {
 	var rules strings.Builder
-	rules.WriteString(tableReset + "table inet nwall {\n")
-	rules.WriteString("  chain lock_ingress {\n    type filter hook prerouting priority -150; policy accept;\n")
-	rules.WriteString("    iifname \"lo\" accept\n")
-	if admin != nil {
-		fmt.Fprintf(&rules, "    %s ct state established accept\n", admin.inputMatch())
-	} else if len(sshPorts) > 0 {
+	const addRule = "add rule inet nwall lock_ingress "
+	rules.WriteString("add table inet nwall\n")
+	rules.WriteString("add chain inet nwall lock_ingress { type filter hook prerouting priority -150; policy accept; }\n")
+	rules.WriteString("flush chain inet nwall lock_ingress\n")
+	rules.WriteString(addRule + "iifname \"lo\" accept\n")
+	if len(sshPorts) > 0 {
 		ports := make([]string, 0, len(sshPorts))
 		for _, number := range slices.Compact(slices.Sorted(slices.Values(sshPorts))) {
 			ports = append(ports, fmt.Sprint(number))
 		}
-		fmt.Fprintf(&rules, "    fib daddr type local tcp dport { %s } ct direction original ct state established accept\n", strings.Join(ports, ", "))
+		fmt.Fprintf(&rules, addRule+"fib daddr type local tcp dport { %s } ct direction original ct state established accept\n", strings.Join(ports, ", "))
 	}
-	rules.WriteString("    ct direction reply ct state established,related accept\n")
-	rules.WriteString("    meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n")
-	rules.WriteString("    fib daddr type local drop comment \"nwall temporary lock\"\n  }\n")
-	rules.WriteString("  chain output { type filter hook output priority filter; policy accept; }\n}\n")
+	rules.WriteString(addRule + "ct direction reply ct state established,related accept\n")
+	rules.WriteString(addRule + "meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n")
+	rules.WriteString(addRule + "fib daddr type local drop comment \"nwall temporary lock\"\n")
 	return []byte(rules.String())
 }
 

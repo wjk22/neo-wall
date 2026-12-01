@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,7 @@ import (
 )
 
 const (
-	blockStart = "# BEGIN NWALL\n"
+	blockStart = "# BEGIN NWALL"
 	blockEnd   = "# END NWALL\n"
 	tableReset = "table inet nwall {}\ndelete table inet nwall\n"
 )
@@ -150,11 +151,6 @@ func (f firewall) forwardTarget(p port) netip.AddrPort {
 }
 
 func (f firewall) render(peer *sshSession) string {
-	return f.renderRules(peer, false)
-}
-
-// Use the historical format only to recognize a managed block saved by 0.1.2.
-func (f firewall) renderRules(peer *sshSession, legacy bool) string {
 	var b strings.Builder
 	b.WriteString(tableReset)
 	b.WriteString("table inet nwall {\n")
@@ -201,34 +197,22 @@ func (f firewall) renderRules(peer *sshSession, legacy bool) string {
 
 	if f.natEnabled() {
 		fmt.Fprintf(&b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
-		ipv4 := "meta nfproto ipv4 "
-		if legacy {
-			ipv4 = ""
-		}
-		fmt.Fprintf(&b, "\t\t%siifname %q oifname %q ct state established,related accept\n", ipv4, f.NAT.WAN, f.NAT.LAN)
+		fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 iifname %q oifname %q ct state established,related accept\n", f.NAT.WAN, f.NAT.LAN)
 		for _, forward := range f.Forwards {
-			family := "ip"
-			if legacy {
-				family = addressFamily(forward.Target.Addr())
-			}
-			fmt.Fprintf(&b, "\t\tiifname %q oifname %q ct status dnat %s daddr %s %s dport %d ct original proto-dst %d accept\n",
-				f.NAT.WAN, f.NAT.LAN, family, forward.Target.Addr(),
+			fmt.Fprintf(&b, "\t\tiifname %q oifname %q ct status dnat ip daddr %s %s dport %d ct original proto-dst %d accept\n",
+				f.NAT.WAN, f.NAT.LAN, forward.Target.Addr(),
 				forward.Listen.Protocol, forward.Target.Port(), forward.Listen.Number)
 		}
-		fmt.Fprintf(&b, "\t\t%siifname %q oifname %q ct state new drop\n", ipv4, f.NAT.WAN, f.NAT.LAN)
+		fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 iifname %q oifname %q ct state new drop\n", f.NAT.WAN, f.NAT.LAN)
 		b.WriteString("\t}\n")
 		fmt.Fprintf(&b, "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"+
 			"\t\tmeta nfproto ipv4 iifname %q oifname %q masquerade\n\t}\n", f.NAT.LAN, f.NAT.WAN)
 	}
-	if len(f.Forwards) > 0 && (legacy || f.natEnabled()) {
+	if len(f.Forwards) > 0 {
 		b.WriteString("\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat + 5; policy accept;\n")
 		for _, forward := range f.Forwards {
-			family, protocol := "ip", "ipv4"
-			if legacy && forward.Target.Addr().Is6() {
-				family, protocol = "ip6", "ipv6"
-			}
-			fmt.Fprintf(&b, "\t\tmeta nfproto %s fib daddr type local %s dport %d counter dnat %s to %s\n",
-				protocol, forward.Listen.Protocol, forward.Listen.Number, family, forward.Target)
+			fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 fib daddr type local %s dport %d counter dnat ip to %s\n",
+				forward.Listen.Protocol, forward.Listen.Number, forward.Target)
 		}
 		b.WriteString("\t}\n")
 	}
@@ -250,24 +234,23 @@ func addressFamily(addr netip.Addr) string {
 	return "ip6"
 }
 
-// The marker comment records UI settings, including an SSH port while its rule is off.
-// The only file loaded by nft is ordinary nft syntax. Refuse to overwrite edits inside our block.
+// The digest covers the exact settings comment and nftables commands written to disk.
 func managed(f *firewall) ([]byte, error) {
 	if f == nil {
-		return []byte(blockStart + tableReset + blockEnd), nil
+		return sealBlock(tableReset), nil
 	}
 	if err := f.validate(); err != nil {
 		return nil, err
 	}
-	return managedBlock(f, false)
-}
-
-func managedBlock(f *firewall, legacy bool) ([]byte, error) {
 	settings, err := json.Marshal(f)
 	if err != nil {
 		return nil, err
 	}
-	return []byte(blockStart + "# nwall " + string(settings) + "\n" + f.renderRules(nil, legacy) + blockEnd), nil
+	return sealBlock("# nwall " + string(settings) + "\n" + f.render(nil)), nil
+}
+
+func sealBlock(body string) []byte {
+	return fmt.Appendf(nil, "%s sha256=%x\n%s%s", blockStart, sha256.Sum256([]byte(body)), body, blockEnd)
 }
 
 func splitConfig(data []byte) (foreign []byte, f *firewall, owned bool, err error) {
@@ -275,28 +258,25 @@ func splitConfig(data []byte) (foreign []byte, f *firewall, owned bool, err erro
 	switch {
 	case start == -1 && end == -1:
 		return data, nil, false, nil
-	case start < 0 || end <= start || (start > 0 && data[start-1] != '\n') ||
+	case start < 0 || end <= start || (start > 0 && data[start-1] != '\n') || data[end-1] != '\n' ||
 		bytes.Count(data, []byte(blockStart)) != 1 || bytes.Count(data, []byte(blockEnd)) != 1:
 		return nil, nil, false, errors.New("nwall markers in /etc/nftables.conf are invalid")
 	}
 	after := end + len(blockEnd)
-	body := data[start+len(blockStart) : end]
+	marker, body, line := bytes.Cut(data[start+len(blockStart):end], []byte("\n"))
+	digest, marked := bytes.CutPrefix(marker, []byte(" sha256="))
+	if !line || !marked || len(digest) != 2*sha256.Size {
+		return nil, nil, false, errors.New("the nwall begin marker in /etc/nftables.conf needs a SHA-256 digest")
+	}
+	if string(digest) != fmt.Sprintf("%x", sha256.Sum256(body)) {
+		return nil, nil, false, errors.New("the nwall block in /etc/nftables.conf was edited")
+	}
 	if !bytes.Equal(body, []byte(tableReset)) {
 		line, _, ok := bytes.Cut(body, []byte("\n"))
 		value, marked := bytes.CutPrefix(line, []byte("# nwall "))
 		var parsed firewall
 		if !ok || !marked || json.Unmarshal(value, &parsed) != nil {
 			return nil, nil, false, errors.New("cannot read the nwall settings in /etc/nftables.conf")
-		}
-		expected, err := managedBlock(&parsed, false)
-		if err != nil {
-			return nil, nil, false, err
-		}
-		if !bytes.Equal(expected, data[start:after]) {
-			legacy, err := managedBlock(&parsed, true)
-			if err != nil || !bytes.Equal(legacy, data[start:after]) {
-				return nil, nil, false, errors.New("the nwall block in /etc/nftables.conf was edited")
-			}
 		}
 		f = &parsed
 	}

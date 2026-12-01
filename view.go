@@ -52,10 +52,12 @@ func inspect() (snapshot, error) {
 			case "input":
 				v.FirewallStatus = "nwall firewall active · input " + c.Policy
 			case "lock_ingress":
-				v.FirewallStatus = "Firewall locked until init or reboot"
 				v.Locked = true
 			}
 		}
+	}
+	if v.Locked {
+		v.FirewallStatus = "Firewall locked until init or reboot"
 	}
 	v.Ports, err = inspectPorts(items)
 	if err != nil {

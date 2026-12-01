@@ -21,7 +21,7 @@ type row struct {
 }
 
 type ui struct {
-	admin          *sshSession
+	login          loginSession
 	sshErr         error
 	view           snapshot
 	draft          firewall
@@ -52,8 +52,8 @@ type planMsg struct {
 }
 type tickMsg time.Time
 
-func newUI(admin *sshSession, sshErr error) *ui {
-	return &ui{admin: admin, sshErr: sshErr, width: 100, height: 28}
+func newUI(login loginSession, sshErr error) *ui {
+	return &ui{login: login, sshErr: sshErr, width: 100, height: 28}
 }
 
 func getView(reload bool, notice string) tea.Cmd {
@@ -102,7 +102,7 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				u.draft.Ports = slices.Clone(u.draft.Ports)
 				u.draft.Forwards = slices.Clone(u.draft.Forwards)
 			} else {
-				u.draft = defaults(detectedSSHPort(u.admin))
+				u.draft = defaults(detectedSSHPort(u.login.ssh))
 			}
 			if priorPending && u.view.Pending == nil && msg.notice == "" {
 				u.notice = "Apply is no longer pending. Check History for its outcome."
@@ -481,16 +481,16 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 				p := u.preview
 				u.mode, u.busy = "", true
 				return afterWork("Applied temporarily. Confirm before the countdown ends.", func() error {
-					_, err := startApply(p, u.admin)
+					_, err := startApply(p, u.login)
 					return err
 				})
 			}
 		}
 	case "confirm":
-		if key == "enter" && u.sshErr == nil && u.view.Pending != nil && canConfirm(u.view.Pending, u.admin) {
+		if key == "enter" && u.sshErr == nil && u.view.Pending != nil && canConfirm(u.view.Pending, u.login.ssh) {
 			u.mode, u.busy = "", true
 			return func() tea.Msg {
-				notice, err := confirmApply(u.admin)
+				notice, err := confirmApply(u.login.ssh)
 				if err != nil {
 					return viewMsg{err: err}
 				}
@@ -500,7 +500,7 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 	case "lock":
 		if key == "enter" {
 			u.mode, u.busy = "", true
-			return afterWork("Firewall locked until nwall init or reboot.", func() error { return temporaryLock(u.admin) })
+			return afterWork("Firewall locked until nwall init or reboot.", func() error { return temporaryLock(u.login.ssh) })
 		}
 	}
 	return nil
@@ -523,10 +523,10 @@ func (u *ui) prepare(restore string) tea.Cmd {
 			if err != nil {
 				return planMsg{err: err}
 			}
-			p, err := newPlan(nil, nil, &entry, "Restore "+restore, u.admin)
+			p, err := newPlan(nil, nil, &entry, "Restore "+restore, u.login)
 			return planMsg{p, err}
 		}
-		p, err := newPlan(&draft, disabled, nil, "Update firewall and network settings", u.admin)
+		p, err := newPlan(&draft, disabled, nil, "Update firewall and network settings", u.login)
 		return planMsg{p, err}
 	}
 }
@@ -573,17 +573,15 @@ func (u *ui) modalView() (string, []string, string, int) {
 			return "Apply finished", nil, "Esc Back", 0
 		}
 		if u.sshErr != nil {
-			return "Confirm the apply", []string{sshSessionText(u.admin, u.sshErr)}, "Esc Back", 0
+			return "Confirm the apply", []string{sshSessionText(u.login, u.sshErr)}, "Esc Back", 0
 		}
-		if !canConfirm(p, u.admin) {
+		if !canConfirm(p, u.login.ssh) {
 			return "Confirm the apply", []string{"Open a new non-loopback SSH login now.", "In that login, run sudo nwall confirm."}, "Esc Back", 0
 		}
 		return "Confirm the apply", []string{"Keep the active rules and save them for boot."}, "Enter Confirm · Esc Back", 0
 	case "lock":
-		details := []string{"Block inbound host connections until nwall init or reboot.", sshSessionText(u.admin, u.sshErr)}
-		if u.admin == nil {
-			details = append(details, "Established connections to SSH listening ports stay open.")
-		}
+		details := []string{"Block inbound host connections until nwall init or reboot.",
+			"Established connections to SSH listening ports stay open."}
 		return "Lock the firewall", details,
 			"Enter Lock · Esc Back", 0
 	default:
@@ -601,7 +599,7 @@ func listenerDetails(l listener) []string {
 }
 
 func (u *ui) View() tea.View {
-	status := sshSessionText(u.admin, u.sshErr)
+	status := sshSessionText(u.login, u.sshErr)
 	if u.view.Pending != nil {
 		status = fmt.Sprintf("Apply pending · %ds left · C Confirm", remaining(u.view.Pending))
 	} else if u.view.Locked {
@@ -716,7 +714,10 @@ func wrapKeys(keys string, width int) []string {
 
 func highlighted(label string, selected bool, palette string) string {
 	if selected {
-		return color("selected", "› "+label)
+		if palette == "text" {
+			palette = "selected"
+		}
+		return color(palette, "› "+label)
 	}
 	return color(palette, "  "+label)
 }

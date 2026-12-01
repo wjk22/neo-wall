@@ -156,6 +156,24 @@ type sshSession struct {
 	Started     uint64
 }
 
+type loginSession struct {
+	ssh    *sshSession
+	remote bool
+}
+
+func activeLogin() (loginSession, error) {
+	return loginAfterProcessCheck(activeSSH())
+}
+
+func loginAfterProcessCheck(ssh *sshSession, err error) (loginSession, error) {
+	if ssh != nil || err != nil {
+		return loginSession{ssh: ssh, remote: ssh != nil}, err
+	}
+	// A multiplexer can hide the sshd ancestor but retain the login scope.
+	out, err := run(nil, "loginctl", "show-session", "self", "--property=Remote", "--value")
+	return loginSession{remote: err == nil && strings.TrimSpace(string(out)) == "yes"}, nil
+}
+
 func (s sshSession) inputMatch() string {
 	return fmt.Sprintf("%s saddr %s %s daddr %s tcp sport %d tcp dport %d",
 		addressFamily(s.Peer.Addr()), s.Peer.Addr(),
