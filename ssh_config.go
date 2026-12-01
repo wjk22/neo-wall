@@ -359,8 +359,7 @@ func inspectSSH() sshView {
 	rootPolicy := firstSSHValue(root, "permitrootlogin")
 	rootMethods := firstSSHValue(root, "authenticationmethods")
 	v.RootKeys = rootPolicy == "prohibit-password" || rootPolicy == "without-password" || settings.DuoRoot
-	v.AllKeys = strings.HasPrefix(firstSSHValue(users, "authenticationmethods"), "publickey") ||
-		firstSSHValue(users, "passwordauthentication") == "no" && firstSSHValue(users, "kbdinteractiveauthentication") == "no"
+	v.AllKeys = sshKeysOnly(users)
 	if v.ManagedDuo {
 		v.AllKeys = yes(settings.AllKeys)
 	}

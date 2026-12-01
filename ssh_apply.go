@@ -137,6 +137,16 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 			if before.Files[sshdRootPAMPath].Present {
 				return p, errors.New("another PAM configuration exists at " + sshdRootPAMPath)
 			}
+			if settings.AllKeys == nil {
+				effective, err := sshdEffective(sshdConfigPath, "")
+				if err != nil {
+					return p, err
+				}
+				if sshKeysOnly(effective) {
+					allKeys := true
+					settings.AllKeys = &allKeys
+				}
+			}
 			root, err := sshdEffective(sshdConfigPath, "root")
 			if err != nil {
 				return p, err

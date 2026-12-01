@@ -331,6 +331,20 @@ func firstSSHValue(values map[string][]string, key string) string {
 	return ""
 }
 
+func sshKeysOnly(values map[string][]string) bool {
+	if methods := firstSSHValue(values, "authenticationmethods"); methods != "" && methods != "any" {
+		for _, method := range strings.FieldsFunc(methods, func(r rune) bool { return r == ' ' || r == ',' }) {
+			if method != "publickey" {
+				return false
+			}
+		}
+		return true
+	}
+	return firstSSHValue(values, "pubkeyauthentication") == "yes" &&
+		firstSSHValue(values, "passwordauthentication") == "no" &&
+		firstSSHValue(values, "kbdinteractiveauthentication") == "no"
+}
+
 func requireAuthorizedKey(account string) error {
 	u, err := user.Lookup(account)
 	if err != nil {

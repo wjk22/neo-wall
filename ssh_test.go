@@ -11,6 +11,22 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+func TestSSHKeysOnlyIncludesEffectiveCloudPolicy(t *testing.T) {
+	config := map[string][]string{
+		"authenticationmethods":        {"any"},
+		"pubkeyauthentication":         {"yes"},
+		"passwordauthentication":       {"no"},
+		"kbdinteractiveauthentication": {"no"},
+	}
+	if !sshKeysOnly(config) {
+		t.Fatal("Duo setup would not recognize the cloud image's keys-only policy")
+	}
+	config["authenticationmethods"] = []string{"publickey,password"}
+	if sshKeysOnly(config) {
+		t.Fatal("a policy that requires a password was recognized as keys-only")
+	}
+}
+
 func TestSSHDropinKeepsRootKeyOnlyWithDuo(t *testing.T) {
 	on := true
 	settings := sshSettings{Ports: []uint16{2223}, RootKeys: &on,
