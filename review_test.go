@@ -57,9 +57,9 @@ func TestRecoveryCommandsAllowUncertainSSH(t *testing.T) {
 }
 
 func TestLockPreservesEstablishedSSH(t *testing.T) {
-	ports := socketActivatedSSHPorts("Listen=[::]:2222 (Stream) 127.0.0.1:3333 (Stream)\nActiveState=active\n",
-		map[string]uint16{"listener": 2222})
-	rules := string(lockRules(append(ports, 22, 22)))
+	ports := socketActivatedSSHPorts("Listen=[::]:2222 (Stream) 127.0.0.1:3333 (Stream)\nListen=[::]:22 (Stream)\nActiveState=active\n",
+		map[string]uint16{"listener": 2222, "second": 22})
+	rules := string(lockRules(append(ports, 2222)))
 	rescue := "tcp dport { 22, 2222 } ct direction original ct state established accept"
 	if !strings.Contains(rules, rescue) || strings.Contains(rules, "3333") ||
 		strings.Index(rules, rescue) > strings.Index(rules, "fib daddr type local drop") {

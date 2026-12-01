@@ -313,14 +313,22 @@ func selectSSHTransport(sshd []sshProcess, sockets []socket, listenPorts []uint1
 	return &sshSession{s.Local, s.Peer, transport, started}, nil
 }
 
-func uptimeTicks() (uint64, error) {
-	ticks, err := run(nil, "getconf", "CLK_TCK")
+func kernelClockFrequency() (float64, error) {
+	ticks, err := run(nil, "/usr/bin/getconf", "CLK_TCK")
 	if err != nil {
 		return 0, err
 	}
 	hz, err := strconv.ParseFloat(strings.TrimSpace(string(ticks)), 64)
 	if err != nil || hz < 1 {
 		return 0, errors.New("cannot read kernel clock ticks")
+	}
+	return hz, nil
+}
+
+func uptimeTicks() (uint64, error) {
+	hz, err := kernelClockFrequency()
+	if err != nil {
+		return 0, err
 	}
 	raw, err := os.ReadFile("/proc/uptime")
 	if err != nil {
@@ -361,6 +369,10 @@ func detectedSSHPort(peer *sshSession) uint16 {
 }
 
 func sshListeningPorts() ([]uint16, error) {
+	return sshPortsFromProc(true)
+}
+
+func sshPortsFromProc(includeTransports bool) ([]uint16, error) {
 	sockets, err := procSockets("tcp")
 	if err != nil {
 		return nil, err
@@ -370,7 +382,7 @@ func sshListeningPorts() ([]uint16, error) {
 		switch {
 		case s.listening():
 			listeners[s.Inode] = s.Local.Port()
-		case s.State == "01":
+		case includeTransports && s.State == "01":
 			established[s.Inode] = s.Local.Port()
 		}
 	}
@@ -421,27 +433,26 @@ func protectingSSHPorts(admin *sshSession) ([]uint16, error) {
 
 func socketActivatedSSHPorts(data string, listeners map[string]uint16) []uint16 {
 	var active bool
-	var sockets string
+	var sockets []string
 	for _, line := range strings.Split(data, "\n") {
 		key, value, _ := strings.Cut(line, "=")
 		switch key {
 		case "ActiveState":
 			active = value == "active"
 		case "Listen":
-			sockets = value
+			sockets = append(sockets, strings.Fields(value)...)
 		}
 	}
 	if !active {
 		return nil
 	}
 	var ports []uint16
-	fields := strings.Fields(sockets)
 	listening := slices.Collect(maps.Values(listeners))
-	for i := 1; i < len(fields); i++ {
-		if fields[i] != "(Stream)" {
+	for i := 1; i < len(sockets); i++ {
+		if sockets[i] != "(Stream)" {
 			continue
 		}
-		_, value, err := net.SplitHostPort(fields[i-1])
+		_, value, err := net.SplitHostPort(sockets[i-1])
 		if err != nil {
 			continue
 		}

@@ -46,7 +46,8 @@ type historyEntry struct {
 	Time                      time.Time
 	BootEnabled               *bool
 	Tuning                    tuning
-	Files                     files `json:"-"`
+	Files                     files        `json:"-"`
+	SSH                       *sshSnapshot `json:",omitempty"`
 }
 
 func saveJSON(path string, value any) error {

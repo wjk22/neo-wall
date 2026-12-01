@@ -17,6 +17,7 @@ type snapshot struct {
 	Firewall             *firewall
 	IPv6, Forwarding     bool
 	Ports                portView
+	SSH                  sshView
 	Networks             []nicView
 	History              []historyEntry
 	Pending              *pending

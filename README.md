@@ -22,9 +22,17 @@ When you start an apply over SSH, a change to the default inbound policy or SSH 
 
 `sudo nwall status` prints current state. `nwall open 443`, `nwall nat LAN WAN`, and `nwall ipv6 off|on` use the same preview and rollback mechanism as the screen. IPv6 stays on if a static global IPv6 address is present. `nwall lock` temporarily blocks inbound connections to the host, preserves established connections to SSH listening ports, and keeps the loaded NAT and forwarding rules in place. `nwall flush` unloads nwall's table, and `nwall init` reloads the managed block.
 
-History keeps the original boot file in `/etc/nwall/history/original`. Restoring it puts those exact bytes back and removes the live nwall table. Other versions can be restored when their non-nwall content matches the current file. The managed block's begin marker stores a SHA-256 digest so nwall can detect manual edits. Apply, flush and init operate only on `inet nwall`.
+History keeps the original boot file in `/etc/nwall/history/original`. Restoring it puts those exact bytes back and removes the live nwall table. Other versions can be restored when their non-nwall firewall content matches the current file. The managed block's begin marker stores a SHA-256 digest so nwall can detect manual edits.
 
 The Ports tab shows what the host firewall can establish from its current rules. Upstream reachability is outside that view. Docker publishing can bypass host input rules. Port forwards require NAT and an IPv4 destination. An open port, SSH listener or Docker published port cannot also be forwarded. NAT refuses to enable while a foreign IPv4 forward chain defaults to dropping traffic.
+
+## SSH
+
+The SSH tab shows the listening ports, activation mode, login policy, and conflicting sshd settings with their file paths. Select a row to preview one change. Port moves keep both listeners available during the trial. Confirm from a new non-loopback SSH login on the new port within 60 seconds, even if you started the change from the console. A reboot during an SSH trial restores the previous SSH files before sshd starts.
+
+The root and all-user keys-only switches check for an authorized key first. When Duo is on, any allowed root login requires a key and Duo. Non-root users use password + Duo or key + Duo according to the all-user switch. Turning Duo on requires a fresh login that passed Duo, including when started from the console.
+
+nwall installs the Duo Unix package from Cisco's signed Debian repository when needed. Enter the test or deployment integration details in the SSH tab. Credentials are in root-only files under `/etc/nwall/duo`. History stores a reference to those files so it can restore a version with Duo. Turning off Duo restores the prior SSH PAM file byte for byte.
 
 ## Tests
 

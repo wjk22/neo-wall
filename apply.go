@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"time"
@@ -30,10 +31,13 @@ type plan struct {
 	Restore               *historyEntry
 	Summary               string
 	Changes               []string
+	SSH                   *sshChange
+	KeepFirewall          bool
 }
 
 type pending struct {
 	ID                    string
+	BootID                string
 	Deadline              int64
 	ReadyTicks            uint64
 	RequiresSSH           bool
@@ -45,6 +49,10 @@ type pending struct {
 	OldRules              []byte
 	OldTuning             tuning
 	Session               *sshSession
+	SSH                   *sshChange
+	SSHWriting            bool
+	KeepFirewall          bool
+	FinalRules            []byte
 }
 
 func locked(work func() error) error {
@@ -64,12 +72,23 @@ func locked(work func() error) error {
 
 func currentPending() (*pending, error) {
 	var p pending
-	err := loadJSON(pendingPath, &p)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	for _, path := range []string{sshPendingPath, pendingPath} {
+		err := loadJSON(path, &p)
+		if !errors.Is(err, os.ErrNotExist) {
+			return &p, err
+		}
 	}
-	return &p, err
+	return nil, nil
 }
+
+func (p *pending) path() string {
+	if p.SSH != nil {
+		return sshPendingPath
+	}
+	return pendingPath
+}
+
+func (p *pending) save() error { return saveJSON(p.path(), p) }
 
 func noPending() error {
 	p, err := currentPending()
@@ -177,6 +196,13 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, 
 		p.Changes = append(p.Changes, "Confirm from a new SSH login after applying")
 	}
 	p.Changes = append(p.Changes, "The system rolls back after 60 seconds without confirmation")
+	if restore != nil {
+		change, err := planSSHRestore(restore)
+		if err != nil {
+			return p, err
+		}
+		p.attachSSH(change, login)
+	}
 	return p, nil
 }
 
@@ -330,6 +356,32 @@ func startApply(p plan, login loginSession) (*pending, error) {
 		if !reflect.DeepEqual(now, p.Before) {
 			return errors.New("configuration changed since the preview. Refresh and try again")
 		}
+		if p.SSH != nil {
+			currentSSH, err := readSSHSnapshot()
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(currentSSH, p.SSH.Before) {
+				return errors.New("SSH configuration changed since the preview. Refresh and try again")
+			}
+			if err := validateSSH(p.SSH.After, p.SSH.ConfirmPort != 0); err != nil {
+				return err
+			}
+			if p.SSH.ConfirmPort != 0 {
+				if err := validateSSH(p.SSH.Trial, true); err != nil {
+					return err
+				}
+			}
+			settings, err := parseSSHSettings(p.SSH.After.Files[sshdDropinPath])
+			if err != nil {
+				return err
+			}
+			if settings.Duo != "" {
+				if err := installDuo(); err != nil {
+					return err
+				}
+			}
+		}
 		live, err := ownedLive(now[configPath].Data)
 		if err != nil {
 			return err
@@ -347,25 +399,44 @@ func startApply(p plan, login loginSession) (*pending, error) {
 			return err
 		}
 		var sshPorts []uint16
-		if login.remote || p.Firewall != nil && len(p.Firewall.Forwards) > 0 {
+		if !p.KeepFirewall && (login.remote || p.Firewall != nil && len(p.Firewall.Forwards) > 0) {
 			sshPorts, err = protectingSSHPorts(login.ssh)
 			if err != nil {
 				return err
 			}
 		}
+		var oldPorts []uint16
+		portMove := p.SSH != nil && p.SSH.ConfirmPort != 0
+		if portMove {
+			oldPorts = p.SSH.Before.Ports
+			for _, number := range p.SSH.After.Ports {
+				if err := availableSSHPort(number, oldPorts); err != nil {
+					return err
+				}
+			}
+			sshPorts = append(sshPorts, p.SSH.Trial.Ports...)
+		}
 		if err := checkRuntimeFirewall(p.Firewall, sshPorts, items); err != nil {
 			return err
 		}
-		runtime := tableReset
+		runtime, finalRules := tableReset, tableReset
 		if p.Firewall != nil {
-			runtime = p.Firewall.render(login.ssh)
+			runtime = p.Firewall.render(login.ssh, oldPorts...)
+			finalRules = p.Firewall.render(nil)
 		}
-		check := []byte(runtime)
-		if p.Restore == nil {
+		check := []byte(finalRules)
+		if p.Restore == nil && !p.KeepFirewall {
 			check = p.After[configPath].Data
 		}
-		if _, err := run(check, "nft", "--check", "-f", "-"); err != nil {
-			return err
+		if !p.KeepFirewall {
+			if _, err := run(check, "nft", "--check", "-f", "-"); err != nil {
+				return err
+			}
+			if portMove {
+				if _, err := run([]byte(runtime), "nft", "--check", "-f", "-"); err != nil {
+					return err
+				}
+			}
 		}
 		kernel, err := readTuning()
 		if err != nil {
@@ -378,6 +449,9 @@ func startApply(p plan, login loginSession) (*pending, error) {
 		target, err := proposedTuning(p, kernel, original, dockerMode(items) != "")
 		if err != nil {
 			return err
+		}
+		if p.KeepFirewall {
+			target = kernel
 		}
 		disablingIPv6 := ipv6Disabling(kernel, target)
 		if disablingIPv6 {
@@ -396,27 +470,60 @@ func startApply(p plan, login loginSession) (*pending, error) {
 		if enabled != p.BootBefore {
 			return errors.New("nftables.service enablement changed since the preview. Refresh and try again")
 		}
+		var sshHistory *sshSnapshot
+		if p.SSH != nil {
+			if err := keepOriginalSSH(p.SSH.Before); err != nil {
+				return err
+			}
+			sshHistory = &p.SSH.After
+		} else {
+			sshHistory, err = activeSSHForHistory()
+			if err != nil {
+				return err
+			}
+		}
 		stamp := time.Now().UTC()
+		requiresSSH := !p.KeepFirewall && login.requiresSSH(previous, p.Firewall, sshPorts, len(live) == 0 || isLocked(live))
+		if p.SSH != nil {
+			requiresSSH = requiresSSH || login.remote || portMove || p.SSH.RequireDuo
+		}
 		state := &pending{ID: stamp.Format(versionTime),
-			RequiresSSH: login.requiresSSH(previous, p.Firewall, sshPorts, len(live) == 0 || isLocked(live)),
-			Before:      now, After: p.After, OldRules: live, OldTuning: oldTuning, Session: login.ssh,
-			BootBefore: p.BootBefore, BootAfter: p.BootAfter}
+			RequiresSSH: requiresSSH, Before: now, After: p.After, OldRules: live, OldTuning: oldTuning, Session: login.ssh,
+			BootBefore: p.BootBefore, BootAfter: p.BootAfter, SSH: p.SSH, KeepFirewall: p.KeepFirewall}
+		if portMove {
+			state.FinalRules = []byte(finalRules)
+		}
 		if err := writeHistory(historyEntry{ID: state.ID, Time: stamp, User: realUser(),
-			Summary: p.Summary, Status: "pending", Files: p.After, BootEnabled: &p.BootAfter, Tuning: target}); err != nil {
+			Summary: p.Summary, Status: "pending", Files: p.After, BootEnabled: &p.BootAfter, Tuning: target,
+			SSH: sshHistory}); err != nil {
 			return err
 		}
 		if err := armRollback(state); err != nil {
 			return errors.Join(err, updateHistory(state.ID, "failed"))
 		}
-		if _, err := run([]byte(runtime), "nft", "-f", "-"); err != nil {
-			return errors.Join(err, rollbackLocked(state))
+		if !p.KeepFirewall {
+			if _, err := run([]byte(runtime), "nft", "-f", "-"); err != nil {
+				return errors.Join(err, rollbackLocked(state))
+			}
+			if err := writeTuning(newTuning); err != nil {
+				return errors.Join(err, rollbackLocked(state))
+			}
 		}
-		if err := writeTuning(newTuning); err != nil {
-			return errors.Join(err, rollbackLocked(state))
+		if p.SSH != nil {
+			state.SSHWriting = true
+			if err := state.save(); err != nil {
+				return errors.Join(err, rollbackLocked(state))
+			}
+			if err := prepareDuo(p.SSH); err != nil {
+				return errors.Join(err, rollbackLocked(state))
+			}
+			if err := applySSHFiles(p.SSH.Trial, portMove); err != nil {
+				return errors.Join(err, rollbackLocked(state))
+			}
 		}
 		state.ReadyTicks, err = uptimeTicks()
 		if err == nil {
-			err = saveJSON(pendingPath, state)
+			err = state.save()
 		}
 		if err != nil {
 			return errors.Join(err, rollbackLocked(state))
@@ -476,15 +583,20 @@ func armRollback(p *pending) error {
 		return err
 	}
 	p.Deadline = clock + int64(applyWindow)
-	if err := saveJSON(pendingPath, p); err != nil {
-		return err
+	if p.SSH != nil {
+		if err := armSSHBootRecovery(p); err != nil {
+			return err
+		}
+	}
+	if err := p.save(); err != nil {
+		return errors.Join(err, removePending(p))
 	}
 	_, err = run(nil, "systemd-run", "--quiet", "--collect", "--unit="+rollbackUnit(p.ID),
 		"--on-active=60s", "--timer-property=AccuracySec=1s", "--property=Restart=on-failure",
 		"--property=RestartSec=5s", rollbackBinary, "__rollback", p.ID)
 	if err != nil {
 		cleanTimer(p.ID)
-		return errors.Join(err, removePending())
+		return errors.Join(err, removePending(p))
 	}
 	armed = true
 	return nil
@@ -492,12 +604,29 @@ func armRollback(p *pending) error {
 
 func rollbackUnit(id string) string { return "nwall-rollback-" + id }
 
-func removePending() error {
-	if err := os.Remove(pendingPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+func removePending(p *pending) error {
+	if err := os.Remove(p.path()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := syncDir(filepath.Dir(p.path())); err != nil {
+		return err
+	}
+	if p.SSH != nil {
+		if err := clearSSHBootRecovery(); err != nil {
+			return err
+		}
+		if p.SSH.DuoEnabled {
+			dir, err := duoProofDir(p)
+			if err != nil {
+				return err
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				return err
+			}
+		}
+	}
 	_ = os.Remove(rollbackBinary)
-	return syncDir(runPath)
+	return nil
 }
 
 func cleanTimer(id string) {
@@ -521,8 +650,17 @@ func confirmApply(admin *sshSession) (string, error) {
 		if p.ReadyTicks == 0 || p.Committed || clock >= p.Deadline {
 			return errors.New("this apply is no longer awaiting confirmation")
 		}
-		if !canConfirm(p, admin) {
-			return errors.New("open a new non-loopback SSH login and run sudo nwall confirm from that login")
+		if p.SSH != nil {
+			id, err := bootID()
+			if err != nil {
+				return err
+			}
+			if id != p.BootID {
+				return errors.New("this SSH apply was interrupted by a reboot")
+			}
+		}
+		if !canConfirm(p, admin) || !p.provenDuo(admin) {
+			return errors.New(p.confirmInstruction())
 		}
 		current, err := currentFiles()
 		if err != nil {
@@ -530,6 +668,11 @@ func confirmApply(admin *sshSession) (string, error) {
 		}
 		if !reflect.DeepEqual(current, p.Before) {
 			return errors.New("configuration changed while this apply was pending")
+		}
+		if p.SSH != nil {
+			if err := p.SSH.sameTrial(); err != nil {
+				return err
+			}
 		}
 		enabled, err := bootEnabled()
 		if err != nil {
@@ -540,7 +683,7 @@ func confirmApply(admin *sshSession) (string, error) {
 		}
 		p.WritingDisk = true
 		p.BootChanged = p.BootBefore != p.BootAfter
-		if err := saveJSON(pendingPath, p); err != nil {
+		if err := p.save(); err != nil {
 			return err
 		}
 		fail := func(err error) error { return errors.Join(err, rollbackLocked(p)) }
@@ -552,18 +695,27 @@ func confirmApply(admin *sshSession) (string, error) {
 				return fail(err)
 			}
 		}
-		if p.Session != nil {
+		if p.SSH != nil {
+			if err := p.SSH.commit(); err != nil {
+				return fail(err)
+			}
+		}
+		if len(p.FinalRules) != 0 {
+			if _, err := run(p.FinalRules, "nft", "-f", "-"); err != nil {
+				return fail(err)
+			}
+		} else if p.Session != nil && !p.KeepFirewall {
 			// Remove only the temporary rescue rule, preserving counters.
 			if err := removeRescueRule(); err != nil {
 				return fail(err)
 			}
 		}
 		p.Committed = true
-		if err := saveJSON(pendingPath, p); err != nil {
+		if err := p.save(); err != nil {
 			p.Committed = false
 			return fail(err)
 		}
-		if err := finishPending(p.ID, "confirmed"); err != nil {
+		if err := finishPending(p, "confirmed"); err != nil {
 			return err // The timer retries finalizing an already committed apply.
 		}
 		notice = confirmationNotice(p, admin)
@@ -583,8 +735,21 @@ func canConfirm(p *pending, admin *sshSession) bool {
 	if admin != nil && (admin.Peer.Addr().Unmap().IsLoopback() || admin.Local.Addr().Unmap().IsLoopback()) {
 		return false
 	}
+	if p.SSH != nil && p.SSH.ConfirmPort != 0 && (admin == nil || admin.Local.Port() != p.SSH.ConfirmPort) {
+		return false
+	}
 	return !p.RequiresSSH || admin != nil && p.ReadyTicks != 0 && admin.Started > p.ReadyTicks &&
 		(p.Session == nil || !p.Session.same(*admin))
+}
+
+func (p *pending) confirmInstruction() string {
+	if p.SSH != nil && p.SSH.ConfirmPort != 0 {
+		return fmt.Sprintf("open a new non-loopback SSH login on port %d and run sudo nwall confirm there", p.SSH.ConfirmPort)
+	}
+	if p.SSH != nil && p.SSH.DuoEnabled {
+		return "open a new non-loopback SSH login, complete Duo, and run sudo nwall confirm there"
+	}
+	return "open a new non-loopback SSH login and run sudo nwall confirm from that login"
 }
 
 func rollback(id string) error {
@@ -602,9 +767,19 @@ func rollback(id string) error {
 
 func rollbackLocked(p *pending) error {
 	if p.Committed {
-		return finishPending(p.ID, "confirmed")
+		return finishPending(p, "confirmed")
 	}
-	err := errors.Join(nftReplace(p.OldRules), writeTuning(p.OldTuning))
+	var err error
+	if !p.KeepFirewall {
+		err = errors.Join(nftReplace(p.OldRules), writeTuning(p.OldTuning))
+	}
+	if p.SSHWriting && p.SSH != nil {
+		sshErr := applySSHFiles(p.SSH.Before, p.SSH.ConfirmPort != 0)
+		err = errors.Join(err, sshErr)
+		if sshErr == nil {
+			err = errors.Join(err, removeNewDuoSecret(p.SSH.NewCredential))
+		}
+	}
 	if p.WritingDisk {
 		err = errors.Join(err, p.Before.writeChanges(p.After))
 	}
@@ -614,17 +789,17 @@ func rollbackLocked(p *pending) error {
 	if err != nil {
 		return err // Leave the rollback service enough state to retry.
 	}
-	return finishPending(p.ID, "rolled back")
+	return finishPending(p, "rolled back")
 }
 
-func finishPending(id, status string) error {
-	if err := updateHistory(id, status); err != nil {
+func finishPending(p *pending, status string) error {
+	if err := updateHistory(p.ID, status); err != nil {
 		return err
 	}
-	if err := removePending(); err != nil {
+	if err := removePending(p); err != nil {
 		return err
 	}
-	cleanTimer(id)
+	cleanTimer(p.ID)
 	return nil
 }
 

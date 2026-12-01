@@ -150,7 +150,7 @@ func (f firewall) forwardTarget(p port) netip.AddrPort {
 	return netip.AddrPort{}
 }
 
-func (f firewall) render(peer *sshSession) string {
+func (f firewall) render(peer *sshSession, additionalSSHPorts ...uint16) string {
 	var b strings.Builder
 	b.WriteString(tableReset)
 	b.WriteString("table inet nwall {\n")
@@ -183,6 +183,11 @@ func (f firewall) render(peer *sshSession) string {
 			source = fmt.Sprintf("%s saddr %s ", addressFamily(f.SSHSource.Addr()), f.SSHSource)
 		}
 		fmt.Fprintf(&b, "\t\t%stcp dport %d jump accept_port comment \"nwall SSH\"\n", source, f.SSHPort)
+		for _, number := range additionalSSHPorts {
+			if number != f.SSHPort {
+				fmt.Fprintf(&b, "\t\t%stcp dport %d jump accept_port comment \"nwall previous SSH port\"\n", source, number)
+			}
+		}
 	}
 	if f.Ping {
 		b.WriteString("\t\tip protocol icmp icmp type echo-request accept\n")

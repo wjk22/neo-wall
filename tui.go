@@ -38,6 +38,7 @@ type ui struct {
 	lan            string
 	preview        plan
 	loaded, busy   bool
+	duoInput       duoCredentials
 }
 
 type viewMsg struct {
@@ -59,6 +60,9 @@ func newUI(login loginSession, sshErr error) *ui {
 func getView(reload bool, notice string) tea.Cmd {
 	return func() tea.Msg {
 		v, err := inspect()
+		if err == nil {
+			v.SSH = inspectSSH()
+		}
 		return viewMsg{v, err, reload, notice}
 	}
 }
@@ -123,6 +127,10 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return u, uiTick()
 	case tea.KeyPressMsg:
 		return u, u.key(msg)
+	case tea.PasteMsg:
+		if !u.busy && u.mode == "edit" {
+			u.insertText(msg.Content)
+		}
 	}
 	return u, nil
 }
@@ -140,6 +148,11 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 			if u.mode == "diff" {
 				u.mode = "preview"
 			} else {
+				u.clearDuoInput()
+				if u.preview.SSH != nil {
+					clear(u.preview.SSH.credential)
+				}
+				u.preview = plan{}
 				u.mode = ""
 			}
 			u.scroll = 0
@@ -254,6 +267,30 @@ func (u *ui) rows() []row {
 			rows = append(rows, row{Text: u.view.Ports.Error})
 		}
 		return rows
+	case 3:
+		s := u.view.SSH
+		if s.Error != "" {
+			return []row{{Text: s.Error}}
+		}
+		activation := "ssh.service · service activation"
+		if s.Socket {
+			activation = "ssh.socket · socket activation"
+		}
+		duo := onOff(s.Duo)
+		if s.Duo && !s.ManagedDuo {
+			duo += " · managed in /etc/pam.d/sshd"
+		}
+		rows := []row{
+			{ID: "sshd-port", Text: "SSH ports · " + sshPortsText(s.Ports) + " · " + activation},
+			{ID: "sshd-root", Text: "Root login · " + s.Root},
+			{ID: "sshd-users", Text: "All users · " + s.Users},
+			{ID: "sshd-duo", Text: "Duo · " + duo},
+			{Text: "Login · " + s.Login},
+		}
+		for _, conflict := range s.Conflicts {
+			rows = append(rows, row{Text: "Conflicting SSH setting · " + terminalText(conflict)})
+		}
+		return rows
 	case 6:
 		var rows []row
 		for i, h := range u.view.History {
@@ -297,6 +334,20 @@ func (u *ui) selectRow(r row, space bool) tea.Cmd {
 			seed = u.draft.SSHSource.String()
 		}
 		u.edit(r, seed)
+	case "sshd-port":
+		u.edit(r, "")
+	case "sshd-root":
+		keys := !u.view.SSH.RootKeys
+		return u.prepareSSH(sshRequest{RootKeys: &keys})
+	case "sshd-users":
+		keys := !u.view.SSH.AllKeys
+		return u.prepareSSH(sshRequest{AllKeys: &keys})
+	case "sshd-duo":
+		if u.view.SSH.Duo {
+			return u.prepareSSH(sshRequest{DisableDuo: true})
+		}
+		u.clearDuoInput()
+		u.edit(row{ID: "duo-integration"}, "")
 	case "port":
 		if r.Index < 0 {
 			u.edit(r, "")
@@ -422,6 +473,9 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 	case "edit":
 		switch key {
 		case "enter":
+			if u.field.ID == "sshd-port" || strings.HasPrefix(u.field.ID, "duo-") {
+				return u.finishSSHEdit()
+			}
 			if err := u.finishEdit(); err != nil {
 				u.err = err.Error()
 			}
@@ -443,12 +497,7 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 				u.buffer = slices.Delete(u.buffer, u.cursor, u.cursor+1)
 			}
 		default:
-			for _, r := range value {
-				if unicode.IsPrint(r) && len(u.buffer) < 128 {
-					u.buffer = slices.Insert(u.buffer, u.cursor, r)
-					u.cursor++
-				}
-			}
+			u.insertText(value)
 		}
 	case "lan", "wan":
 		switch key {
@@ -479,15 +528,27 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 		case "enter":
 			if u.mode == "preview" {
 				p := u.preview
+				u.preview = plan{}
 				u.mode, u.busy = "", true
-				return afterWork("Applied temporarily. Confirm before the countdown ends.", func() error {
-					_, err := startApply(p, u.login)
-					return err
-				})
+				return func() tea.Msg {
+					if p.SSH != nil {
+						defer clear(p.SSH.credential)
+					}
+					state, err := startApply(p, u.login)
+					if err != nil {
+						return viewMsg{err: err}
+					}
+					notice := "Applied temporarily. Confirm before the countdown ends."
+					if state.RequiresSSH {
+						notice = "To keep the change, " + state.confirmInstruction() + "."
+					}
+					return getView(true, notice)()
+				}
 			}
 		}
 	case "confirm":
-		if key == "enter" && u.sshErr == nil && u.view.Pending != nil && canConfirm(u.view.Pending, u.login.ssh) {
+		if key == "enter" && u.sshErr == nil && u.view.Pending != nil &&
+			canConfirm(u.view.Pending, u.login.ssh) && u.view.Pending.provenDuo(u.login.ssh) {
 			u.mode, u.busy = "", true
 			return func() tea.Msg {
 				notice, err := confirmApply(u.login.ssh)
@@ -504,6 +565,15 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+func (u *ui) insertText(value string) {
+	for _, r := range value {
+		if unicode.IsPrint(r) && len(u.buffer) < 128 {
+			u.buffer = slices.Insert(u.buffer, u.cursor, r)
+			u.cursor++
+		}
+	}
 }
 
 func (u *ui) prepare(restore string) tea.Cmd {
@@ -537,8 +607,13 @@ func (u *ui) modalView() (string, []string, string, int) {
 		labels := map[string]string{
 			"ssh-port": "SSH port", "ssh-source": "SSH source (blank for any source)",
 			"port": "Open port (443 or 443/udp)", "forward": "Forward (8443/tcp 192.0.2.10:443)",
+			"sshd-port": "New SSH port", "duo-integration": "Duo integration key",
+			"duo-secret": "Duo secret key", "duo-host": "Duo API hostname",
 		}
 		input := string(u.buffer[:u.cursor]) + "▏" + string(u.buffer[u.cursor:])
+		if u.field.ID == "duo-secret" {
+			input = strings.Repeat("•", u.cursor) + "▏" + strings.Repeat("•", len(u.buffer)-u.cursor)
+		}
 		return labels[u.field.ID], []string{input}, "← → Move cursor · Enter Save edit · Esc Back", 0
 	case "lan", "wan":
 		var lines []string
@@ -547,9 +622,9 @@ func (u *ui) modalView() (string, []string, string, int) {
 		}
 		return "Choose NAT " + strings.ToUpper(u.mode), lines, "↑ ↓ Select · Enter Choose · Esc Back", u.scroll
 	case "preview":
-		return u.preview.Summary, u.preview.Changes, "↑ ↓ Scroll · Enter Apply · D nft diff · Esc Back", u.scroll
+		return u.preview.Summary, u.preview.Changes, "↑ ↓ Scroll · Enter Apply · D Diff · Esc Back", u.scroll
 	case "diff":
-		return "nftables diff", strings.Split(configDiff(u.preview.Before[configPath].Data, u.preview.After[configPath].Data), "\n"),
+		return "Configuration diff", strings.Split(u.preview.diff(), "\n"),
 			"↑ ↓ Scroll · Esc Preview", u.scroll
 	case "listener":
 		if u.field.Index >= len(u.view.Ports.Listeners) {
@@ -575,8 +650,8 @@ func (u *ui) modalView() (string, []string, string, int) {
 		if u.sshErr != nil {
 			return "Confirm the apply", []string{sshSessionText(u.login, u.sshErr)}, "Esc Back", 0
 		}
-		if !canConfirm(p, u.login.ssh) {
-			return "Confirm the apply", []string{"Open a new non-loopback SSH login now.", "In that login, run sudo nwall confirm."}, "Esc Back", 0
+		if !canConfirm(p, u.login.ssh) || !p.provenDuo(u.login.ssh) {
+			return "Confirm the apply", []string{"To keep the change, " + p.confirmInstruction() + "."}, "Esc Back", 0
 		}
 		return "Confirm the apply", []string{"Keep the active rules and save them for boot."}, "Enter Confirm · Esc Back", 0
 	case "lock":
@@ -651,7 +726,9 @@ func (u *ui) View() tea.View {
 			detail = append(detail, "Host firewall view. Upstream reachability is unknown.")
 		case 6:
 			bottom = "← → Tabs · ↑ ↓ Select · Enter Restore preview · R Refresh · ? Keys · Q Quit"
-		case 3, 4, 5:
+		case 3:
+			bottom = "← → Tabs · ↑ ↓ Rows · Enter Action · C Confirm · R Refresh · Q Quit"
+		case 4, 5:
 			bottom = "← → Tabs · R Refresh · ? Keys · Q Quit"
 		}
 	} else {

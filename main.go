@@ -56,6 +56,14 @@ func dispatch(args []string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("run nwall with sudo")
 	}
+	if len(args) == 1 {
+		switch args[0] {
+		case "__duo-verified":
+			return verifyDuoAuthentication()
+		case "__ssh-boot-rollback":
+			return rollbackSSHAtBoot()
+		}
+	}
 	if err := checkPlatform(); err != nil {
 		return err
 	}

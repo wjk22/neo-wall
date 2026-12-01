@@ -49,7 +49,11 @@ func checkPlatform() error {
 }
 
 func run(input []byte, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	return runTimeout(12*time.Second, input, name, args...)
+}
+
+func runTimeout(timeout time.Duration, input []byte, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = "/"
