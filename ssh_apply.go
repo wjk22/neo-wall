@@ -157,6 +157,9 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 			case "no":
 				settings.DuoRoot = false
 			default:
+				if err := requireAuthorizedKey("root"); err != nil {
+					return p, errors.New("root must have a key in authorized_keys before enabling Duo")
+				}
 				settings.DuoRoot = true
 			}
 			if settings.DuoRoot {

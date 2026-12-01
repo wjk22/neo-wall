@@ -4,12 +4,96 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/netip"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 )
+
+func TestDuoEnableRequiresRootKey(t *testing.T) {
+	if os.Getenv("NWALL_DUO_KEY_HELPER") == "1" {
+		testDuoRootKeyInNamespace(t)
+		return
+	}
+	if os.Getenv("NWALL_TEST_NETNS") != "1" {
+		t.Skip("set NWALL_TEST_NETNS=1 to test the Duo plan in isolated config and network namespaces")
+	}
+	mountNS, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("unshare", "-Urnm", "sh", "-euc", `
+		mount --make-rprivate /
+		mount -t tmpfs tmpfs /etc
+		mount -t tmpfs tmpfs /run
+		mount -t tmpfs tmpfs /usr/sbin
+		export PATH=/usr/sbin:/usr/bin:/bin
+		mkdir -p /etc/ssh/sshd_config.d /etc/pam.d
+		printf 'root:x:0:0:root:/root:/bin/sh\n' >/etc/passwd
+		printf 'Include /etc/ssh/sshd_config.d/*.conf\n' >/etc/ssh/sshd_config
+		printf '@include common-auth\n' >/etc/pam.d/sshd
+		cat >/usr/sbin/sshd <<'SSHD'
+#!/bin/sh
+if test "$1" = -t; then
+	printf 'candidate validation reached\n' >&2
+	exit 1
+fi
+printf 'permitrootlogin %s\nauthorizedkeysfile /etc/ssh/test-root-keys\n' "$NWALL_TEST_ROOT_POLICY"
+SSHD
+		cat >/usr/sbin/systemctl <<'SYSTEMCTL'
+#!/bin/sh
+case "$1/$2" in
+	is-active/--quiet) test "$3" = ssh.socket ;;
+	show/--property=Listen) printf '[::]:22 (Stream)\n' ;;
+	show/--property=Accept) printf 'no\n' ;;
+	show/-p) printf 'KillMode=process\nExecStop=\nExecStopPost=\n' ;;
+	*) exit 1 ;;
+esac
+SYSTEMCTL
+		chmod +x /usr/sbin/sshd /usr/sbin/systemctl
+		exec "$1" -test.run '^TestDuoEnableRequiresRootKey$' -test.v
+	`, "nwall-duo-key-test", os.Args[0])
+	cmd.Env = append(os.Environ(), "NWALL_DUO_KEY_HELPER=1", "NWALL_PARENT_MNT="+mountNS)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated SSH plan: %v\n%s", err, output)
+	}
+}
+
+func testDuoRootKeyInNamespace(t *testing.T) {
+	ns, err := os.Readlink("/proc/self/ns/mnt")
+	if parent := os.Getenv("NWALL_PARENT_MNT"); err != nil || parent == "" || ns == parent {
+		t.Fatal("Duo planning test needs a separate mount namespace")
+	}
+	creds := duoCredentials{strings.Repeat("K", 20), strings.Repeat("S", 40), "api-12345678.duosecurity.com"}
+	for _, tt := range []struct {
+		policy, name, want string
+		withKey            bool
+	}{
+		{"yes", "allowed without key", "root must have a key in authorized_keys before enabling Duo", false},
+		{"prohibit-password", "keys-only without key", "root must have a key in authorized_keys before enabling Duo", false},
+		{"no", "disabled without key", "/usr/sbin/sshd: candidate validation reached", false},
+		{"yes", "allowed with key", "/usr/sbin/sshd: candidate validation reached", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("NWALL_TEST_ROOT_POLICY", tt.policy)
+			if tt.withKey {
+				if _, err := run(nil, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/etc/ssh/test-key"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename("/etc/ssh/test-key.pub", "/etc/ssh/test-root-keys"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p, err := newSSHPlan(sshRequest{Duo: &creds}, loginSession{})
+			if p.SSH != nil || err == nil || err.Error() != tt.want {
+				t.Fatalf("Duo plan error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
 
 func TestSSHKeysOnlyIncludesEffectiveCloudPolicy(t *testing.T) {
 	config := map[string][]string{
