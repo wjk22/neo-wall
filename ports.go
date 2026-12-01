@@ -53,21 +53,28 @@ func dockerMode(rules []nftItem) string {
 			return "native nftables"
 		}
 	}
-	for _, item := range rules {
-		if c := item.Chain; c != nil && c.Table == "filter" &&
-			(c.Name == "DOCKER-USER" || c.Name == "DOCKER-FORWARD" || c.Name == "DOCKER") {
-			return "iptables-nft"
-		}
+	if dockerIPTables(rules) {
+		return "iptables-nft"
 	}
 	return ""
 }
 
-func dockerInfo() ([]dockerContainer, []dockerNetwork, error) {
+func dockerIPTables(rules []nftItem) bool {
+	for _, item := range rules {
+		if c := item.Chain; c != nil && c.Table == "filter" &&
+			(c.Name == "DOCKER-USER" || c.Name == "DOCKER-FORWARD" || c.Name == "DOCKER") {
+			return true
+		}
+	}
+	return false
+}
+
+func dockerClient() (*http.Client, error) {
 	const socket = "/var/run/docker.sock"
 	if _, err := os.Stat(socket); os.IsNotExist(err) {
-		return nil, nil, nil
+		return nil, nil
 	} else if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	transport := &http.Transport{
 		DisableKeepAlives: true,
@@ -75,25 +82,51 @@ func dockerInfo() ([]dockerContainer, []dockerNetwork, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 		},
 	}
-	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
-	get := func(path string, value any) error {
-		resp, err := client.Get("http://docker" + path)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("Docker %s responded with %s", path, resp.Status)
-		}
-		return json.NewDecoder(resp.Body).Decode(value)
+	return &http.Client{Transport: transport, Timeout: 2 * time.Second}, nil
+}
+
+func dockerGet(client *http.Client, path string, value any) error {
+	resp, err := client.Get("http://docker" + path)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("Docker %s responded with %s", path, resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(value)
+}
+
+func dockerInfo() ([]dockerContainer, []dockerNetwork, error) {
+	client, err := dockerClient()
+	if err != nil || client == nil {
+		return nil, nil, err
 	}
 	var containers []dockerContainer
 	var networks []dockerNetwork
-	if err := get("/containers/json", &containers); err != nil {
+	if err := dockerGet(client, "/containers/json", &containers); err != nil {
 		return nil, nil, err
 	}
-	err := get("/networks", &networks)
+	err = dockerGet(client, "/networks", &networks)
 	return containers, networks, err
+}
+
+func dockerPublishedPorts(rules []nftItem) ([]dockerContainer, error) {
+	client, err := dockerClient()
+	if err != nil {
+		return nil, fmt.Errorf("cannot check Docker published ports: %w", err)
+	}
+	if client == nil {
+		if dockerMode(rules) != "" {
+			return nil, fmt.Errorf("cannot check Docker published ports without the Docker socket")
+		}
+		return nil, nil
+	}
+	var containers []dockerContainer
+	if err := dockerGet(client, "/containers/json", &containers); err != nil {
+		return nil, fmt.Errorf("cannot check Docker published ports: %w", err)
+	}
+	return containers, nil
 }
 
 func scanListeners() ([]socket, map[string][]string, error) {

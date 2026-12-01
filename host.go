@@ -129,32 +129,44 @@ func nftReplace(table []byte) error {
 	return err
 }
 
-func checkForwardPath(items []nftItem, pair natPair, ipv6 bool) error {
+func checkRuntimeFirewall(f *firewall, sshPorts []uint16, items []nftItem) error {
+	if f == nil {
+		return nil
+	}
+	if err := f.validate(); err != nil {
+		return err
+	}
+	if f.natEnabled() {
+		if err := checkForwardPath(items); err != nil {
+			return err
+		}
+	}
+	if len(f.Forwards) == 0 {
+		return nil
+	}
+	docker, err := dockerPublishedPorts(items)
+	if err != nil {
+		return err
+	}
+	return f.checkForwardBindings(sshPorts, docker)
+}
+
+func checkForwardPath(items []nftItem) error {
 	for _, item := range items {
 		c := item.Chain
 		if c == nil || c.Table == "nwall" && c.Family == "inet" ||
 			c.Hook != "forward" || c.Policy != "drop" ||
-			(c.Family != "inet" && c.Family != "ip" && !(ipv6 && c.Family == "ip6")) {
+			(c.Family != "inet" && c.Family != "ip") {
 			continue
 		}
 		detail := fmt.Sprintf("Forwarding stays off because %s %s/%s drops forwarded traffic by default.", c.Family, c.Table, c.Name)
-		if c.Table == "filter" && c.Name == "FORWARD" && dockerMode(items) == "iptables-nft" {
+		if c.Family == "ip" && c.Table == "filter" && c.Name == "FORWARD" && dockerIPTables(items) {
 			detail = "NAT stays off because Docker's FORWARD policy is DROP."
-			if pair != (natPair{}) {
-				detail += fmt.Sprintf("\nDocker's forwarding exception for this pair is:\n"+
-					"  iptables -I DOCKER-USER -i %s -o %s -j ACCEPT\n"+
-					"  iptables -I DOCKER-USER -i %s -o %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n"+
-					"To use nwall NAT, configure Docker's ip-forward-no-drop option and clear the existing DROP policy. %s",
-					shellQuote(pair.LAN), shellQuote(pair.WAN), shellQuote(pair.WAN), shellQuote(pair.LAN), dockerRouterDoc)
-			}
+			detail += "\nConfigure Docker's ip-forward-no-drop option and clear the existing DROP policy. " + dockerRouterDoc
 		}
 		return errors.New(detail)
 	}
 	return nil
-}
-
-func shellQuote(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
 type nftToken struct {
@@ -248,8 +260,16 @@ func sanitizeIncludes(data []byte, stripFlush bool, includes map[string]bool) ([
 			}
 			clean = append(clean, data[last:t.start]...)
 			last = next.end
-			if i+2 < len(tokens) && tokens[i+2].value == ";" && !tokens[i+2].quoted {
-				last = tokens[i+2].end
+			following := i + 2
+			if following < len(tokens) && !tokens[following].quoted {
+				switch tokens[following].value {
+				case "inet", "ip", "ip6", "arp", "bridge", "netdev":
+					last = tokens[following].end
+					following++
+				}
+			}
+			if following < len(tokens) && !tokens[following].quoted && tokens[following].value == ";" {
+				last = tokens[following].end
 			}
 		case t.value == "include":
 			if !next.quoted || strings.Contains(next.value, "\\") {

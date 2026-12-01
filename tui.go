@@ -22,6 +22,7 @@ type row struct {
 
 type ui struct {
 	admin          *sshSession
+	sshErr         error
 	view           snapshot
 	draft          firewall
 	ipv6           *bool
@@ -51,8 +52,8 @@ type planMsg struct {
 }
 type tickMsg time.Time
 
-func newUI(admin *sshSession) *ui {
-	return &ui{admin: admin, width: 100, height: 28}
+func newUI(admin *sshSession, sshErr error) *ui {
+	return &ui{admin: admin, sshErr: sshErr, width: 100, height: 28}
 }
 
 func getView(reload bool, notice string) tea.Cmd {
@@ -384,8 +385,8 @@ func (u *ui) finishEdit() error {
 			return err
 		}
 		target, err := netip.ParseAddrPort(fields[1])
-		if err != nil || target.Port() == 0 || !target.Addr().IsGlobalUnicast() || target.Addr().Zone() != "" {
-			return fmt.Errorf("enter a unicast destination address and port")
+		if err != nil || target.Port() == 0 || !target.Addr().Is4() || !target.Addr().IsGlobalUnicast() {
+			return fmt.Errorf("enter a unicast IPv4 destination address and port")
 		}
 		for i, old := range u.draft.Forwards {
 			if i != index && old.Listen == p {
@@ -486,9 +487,15 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 			}
 		}
 	case "confirm":
-		if key == "enter" && u.view.Pending != nil && canConfirm(u.view.Pending, u.admin) {
+		if key == "enter" && u.sshErr == nil && u.view.Pending != nil && canConfirm(u.view.Pending, u.admin) {
 			u.mode, u.busy = "", true
-			return afterWork("Applied and saved for boot.", func() error { return confirmApply(u.admin) })
+			return func() tea.Msg {
+				notice, err := confirmApply(u.admin)
+				if err != nil {
+					return viewMsg{err: err}
+				}
+				return getView(true, notice)()
+			}
 		}
 	case "lock":
 		if key == "enter" {
@@ -500,6 +507,10 @@ func (u *ui) modalKey(key, value string) tea.Cmd {
 }
 
 func (u *ui) prepare(restore string) tea.Cmd {
+	if u.sshErr != nil {
+		u.err = displayError(u.sshErr)
+		return nil
+	}
 	if u.view.Pending != nil {
 		u.mode = "confirm"
 		return nil
@@ -512,10 +523,10 @@ func (u *ui) prepare(restore string) tea.Cmd {
 			if err != nil {
 				return planMsg{err: err}
 			}
-			p, err := newPlan(nil, nil, &entry, "Restore "+restore)
+			p, err := newPlan(nil, nil, &entry, "Restore "+restore, u.admin)
 			return planMsg{p, err}
 		}
-		p, err := newPlan(&draft, disabled, nil, "Update firewall and network settings")
+		p, err := newPlan(&draft, disabled, nil, "Update firewall and network settings", u.admin)
 		return planMsg{p, err}
 	}
 }
@@ -561,12 +572,19 @@ func (u *ui) modalView() (string, []string, string, int) {
 		if p == nil {
 			return "Apply finished", nil, "Esc Back", 0
 		}
+		if u.sshErr != nil {
+			return "Confirm the apply", []string{sshSessionText(u.admin, u.sshErr)}, "Esc Back", 0
+		}
 		if !canConfirm(p, u.admin) {
-			return "Confirm the apply", []string{"Open a new SSH login now.", "In that login, run sudo nwall confirm."}, "Esc Back", 0
+			return "Confirm the apply", []string{"Open a new non-loopback SSH login now.", "In that login, run sudo nwall confirm."}, "Esc Back", 0
 		}
 		return "Confirm the apply", []string{"Keep the active rules and save them for boot."}, "Enter Confirm · Esc Back", 0
 	case "lock":
-		return "Lock the firewall", []string{"Block inbound host connections until nwall init or reboot.", sessionText(u.admin)},
+		details := []string{"Block inbound host connections until nwall init or reboot.", sshSessionText(u.admin, u.sshErr)}
+		if u.admin == nil {
+			details = append(details, "Established connections to SSH listening ports stay open.")
+		}
+		return "Lock the firewall", details,
 			"Enter Lock · Esc Back", 0
 	default:
 		return "Keys", []string{
@@ -583,7 +601,7 @@ func listenerDetails(l listener) []string {
 }
 
 func (u *ui) View() tea.View {
-	status := sessionText(u.admin)
+	status := sshSessionText(u.admin, u.sshErr)
 	if u.view.Pending != nil {
 		status = fmt.Sprintf("Apply pending · %ds left · C Confirm", remaining(u.view.Pending))
 	} else if u.view.Locked {

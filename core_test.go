@@ -48,13 +48,14 @@ func TestForeignForwardPolicy(t *testing.T) {
 		{Chain: &nftChain{Family: "ip", Table: "filter", Name: "DOCKER-USER"}},
 		{Chain: &nftChain{Family: "ip", Table: "filter", Name: "FORWARD", Hook: "forward", Policy: "drop"}},
 	}
-	if got := checkForwardPath(items, natPair{"lan0", "wan0"}, false); got == nil ||
+	if got := checkForwardPath(items); got == nil ||
 		!strings.Contains(got.Error(), "Docker's FORWARD policy is DROP") ||
-		!strings.Contains(got.Error(), "iptables -I DOCKER-USER") {
+		!strings.Contains(got.Error(), "ip-forward-no-drop") ||
+		strings.Contains(got.Error(), "DOCKER-USER") {
 		t.Fatalf("incorrect Docker policy guidance: %v", got)
 	}
 	items[1].Chain.Policy = "accept"
-	if err := checkForwardPath(items, natPair{"lan0", "wan0"}, false); err != nil {
+	if err := checkForwardPath(items); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -103,18 +104,32 @@ func TestNamespaceRules(t *testing.T) {
 	f.Ports = []port{{"tcp", 443}, {"udp", 1234}}
 	f.Forwards = []portForward{
 		{port{"tcp", 8443}, netip.MustParseAddrPort("192.0.2.10:443")},
-		{port{"udp", 5343}, netip.MustParseAddrPort("[2001:db8::10]:443")},
+		{port{"udp", 5343}, netip.MustParseAddrPort("192.0.2.11:443")},
 	}
 	f.NAT = natPair{"lan0", "wan0"}
 	path := t.TempDir() + "/test.nft"
-	if err := os.WriteFile(path, []byte(f.render(nil)), 0600); err != nil {
+	block, err := managed(&f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := activeConfig([]byte("flush ruleset\nflush table ip docker-bridges\ndelete table inet fail2ban\n"), block)
+	_, rules, err := initializationRules(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, rules, 0600); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("unshare", "-Urn", "sh", "-euc", `
 		nft add table ip unrelated
+		nft add table ip docker-bridges
+		nft add chain ip docker-bridges sentinel
+		nft add table inet fail2ban
 		nft -f "$1"
 		nft -f "$1"
 		nft list table ip unrelated >/dev/null
+		nft list chain ip docker-bridges sentinel >/dev/null
+		nft list table inet fail2ban >/dev/null
 		nft list table inet nwall
 	`, "nwall-test", path)
 	out, err := cmd.CombinedOutput()
@@ -141,6 +156,16 @@ func TestSSHConfirmationRequiresNewTransport(t *testing.T) {
 	next.Peer = netip.MustParseAddrPort("192.0.2.2:40001")
 	if !canConfirm(&p, &next) {
 		t.Fatal("a fresh connection cannot confirm")
+	}
+	for _, peer := range []string{"127.0.0.2:40001", "[::1]:40001", "[::ffff:127.0.0.1]:40001"} {
+		next.Peer = netip.MustParseAddrPort(peer)
+		if canConfirm(&p, &next) {
+			t.Errorf("a fresh loopback connection from %s can confirm", peer)
+		}
+	}
+	if canConfirm(&pending{}, &next) || !canConfirm(&pending{RequiresSSH: true}, nil) ||
+		!strings.Contains(confirmationNotice(&pending{}, nil), "SSH was not tested") {
+		t.Fatal("console confirmation or its SSH notice is wrong")
 	}
 }
 

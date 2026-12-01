@@ -29,7 +29,6 @@ type plan struct {
 	IPv6                  *bool
 	Restore               *historyEntry
 	Summary               string
-	RequiresSSH           bool
 	Changes               []string
 }
 
@@ -91,7 +90,7 @@ func bootClock() (int64, error) {
 	return ts.Nano(), nil
 }
 
-func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string) (plan, error) {
+func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, admin *sshSession) (plan, error) {
 	p := plan{Firewall: f, IPv6: disable, Restore: restore, Summary: summary}
 	before, err := currentFiles()
 	if err != nil {
@@ -103,61 +102,44 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string) 
 		return p, err
 	}
 	p.BootAfter = true
-	foreign, previous, _, err := splitConfig(before[configPath].Data)
-	if err != nil {
-		return p, err
-	}
-	previousForeign := foreign
 	if restore != nil {
 		if restore.BootEnabled != nil {
 			p.BootAfter = *restore.BootEnabled
 		}
 		p.After = maps.Clone(restore.Files)
-		foreign, p.Firewall, _, err = splitConfig(restore.Files[configPath].Data)
+		p.Changes = append(p.Changes, "Restore "+restore.ID+" · "+restore.Summary)
+	}
+	cfg, err := planBootFile(before[configPath], f, restore)
+	if err != nil {
+		return p, err
+	}
+	if cfg.removedFlush {
+		p.Changes = append(p.Changes, "Remove the global flush from the active boot file")
+	}
+	p.After[configPath], p.Firewall = cfg.file, cfg.next
+	if disable != nil {
+		p.After[ipv6Path] = savedFile{}
+		if *disable {
+			p.After[ipv6Path] = savedFile{true, 0644, []byte(ipv6Disabled)}
+		}
+	}
+	if restore != nil && restore.ID == "original" {
+		p.After[forwardPath] = withoutIPv6Forwarding(p.After[forwardPath])
+	} else {
+		p.After[forwardPath] = savedFile{}
+		if p.Firewall != nil && p.Firewall.natEnabled() {
+			p.After[forwardPath] = savedFile{true, 0644, []byte("net.ipv4.ip_forward = 1\n")}
+		}
+	}
+	needsSSH := false
+	if admin != nil {
+		ports, err := protectingSSHPorts(admin)
 		if err != nil {
 			return p, err
 		}
-		p.Changes = append(p.Changes, "Restore "+restore.ID+" · "+restore.Summary)
+		needsSSH = sshChanged(cfg.previous, p.Firewall, ports)
 	}
-	clean, err := sanitizeConfig(foreign, true)
-	if err != nil {
-		return p, err
-	}
-	if !bytes.Equal(clean, foreign) {
-		p.Changes = append(p.Changes, "Remove the global flush from the active boot file")
-	}
-	block, err := managed(p.Firewall)
-	if err != nil {
-		return p, err
-	}
-	cfg := p.After[configPath]
-	if !cfg.Present {
-		cfg = savedFile{Present: true, Mode: 0644}
-	}
-	cfg.Data = activeConfig(clean, block)
-	p.After[configPath] = cfg
-	if restore == nil {
-		if disable != nil {
-			p.After[ipv6Path] = savedFile{}
-			if *disable {
-				p.After[ipv6Path] = savedFile{true, 0644, []byte(ipv6Disabled)}
-			}
-		}
-		ipv4, ipv6 := forwarding(p.Firewall)
-		p.After[forwardPath] = savedFile{}
-		var lines string
-		if ipv4 {
-			lines += "net.ipv4.ip_forward = 1\n"
-		}
-		if ipv6 {
-			lines += "net.ipv6.conf.all.forwarding = 1\n"
-		}
-		if lines != "" {
-			p.After[forwardPath] = savedFile{true, 0644, []byte(lines)}
-		}
-	}
-	p.RequiresSSH = sshChanged(previous, p.Firewall) || restore != nil && !bytes.Equal(previousForeign, foreign)
-	p.Changes = append(p.Changes, firewallChanges(previous, p.Firewall)...)
+	p.Changes = append(p.Changes, firewallChanges(cfg.previous, p.Firewall)...)
 	if p.BootBefore != p.BootAfter {
 		p.Changes = append(p.Changes, "Debian's nftables.service at boot: "+onOff(p.BootAfter))
 	}
@@ -174,6 +156,9 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string) 
 	}
 	if ipv6Change != nil {
 		if *ipv6Change {
+			if err := checkIPv6Off(); err != nil {
+				return p, err
+			}
 			p.Changes = append(p.Changes, "Disable IPv6 in the kernel; keep it on for loopback")
 			sockets, err := procSockets("tcp")
 			if err != nil {
@@ -188,21 +173,71 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string) 
 			p.Changes = append(p.Changes, "Enable IPv6 in the kernel; global addresses return when networking runs again")
 		}
 	}
-	if p.RequiresSSH {
+	if needsSSH {
 		p.Changes = append(p.Changes, "Confirm from a new SSH login after applying")
 	}
 	p.Changes = append(p.Changes, "The system rolls back after 60 seconds without confirmation")
 	return p, nil
 }
 
-func sshChanged(old, next *firewall) bool {
+type plannedBootFile struct {
+	file           savedFile
+	previous, next *firewall
+	removedFlush   bool
+}
+
+func planBootFile(current savedFile, next *firewall, restore *historyEntry) (plannedBootFile, error) {
+	foreign, previous, _, err := splitConfig(current.Data)
+	result := plannedBootFile{file: current, previous: previous, next: next}
+	if err != nil {
+		return result, err
+	}
+	if restore != nil {
+		result.file = restore.Files[configPath]
+		if restore.ID == "original" {
+			result.next = nil
+			return result, nil
+		}
+		archivedForeign, archived, owned, err := splitConfig(result.file.Data)
+		if err != nil {
+			return result, err
+		}
+		if !bytes.Equal(foreign, archivedForeign) {
+			return result, errors.New("cannot restore this version because the non-nwall part of /etc/nftables.conf differs from the current file")
+		}
+		result.next = archived
+		if !owned {
+			return result, nil
+		}
+	} else {
+		clean, err := sanitizeConfig(foreign, true)
+		if err != nil {
+			return result, err
+		}
+		result.removedFlush = !bytes.Equal(clean, foreign)
+		foreign = clean
+		if !result.file.Present {
+			result.file = savedFile{Present: true, Mode: 0644}
+		}
+	}
+	block, err := managed(result.next)
+	if err != nil {
+		return result, err
+	}
+	result.file.Data = activeConfig(foreign, block)
+	return result, nil
+}
+
+func sshChanged(old, next *firewall, sshPorts []uint16) bool {
 	switch {
+	case old == nil && next == nil:
+		return false
 	case old == nil:
-		return next != nil && (next.Deny || next.SSH)
+		return next.touchesSSH(firewall{SSHPort: next.SSHPort}, sshPorts)
 	case next == nil:
-		return old.Deny || old.SSH
+		return old.touchesSSH(firewall{SSHPort: old.SSHPort}, sshPorts)
 	default:
-		return next.touchesSSH(*old)
+		return next.touchesSSH(*old, sshPorts)
 	}
 }
 
@@ -248,42 +283,26 @@ func firewallChanges(old, next *firewall) []string {
 	return lines
 }
 
-func forwarding(f *firewall) (ipv4, ipv6 bool) {
-	if f != nil {
-		ipv4 = f.NAT != (natPair{})
-		for _, x := range f.Forwards {
-			ipv4 = ipv4 || x.Target.Addr().Is4()
-			ipv6 = ipv6 || x.Target.Addr().Is6()
-		}
-	}
-	return ipv4, ipv6
-}
-
 func proposedTuning(p plan, before tuning, original historyEntry, docker bool) (tuning, error) {
 	next := maps.Clone(before)
-	applyForward := func(previouslyOwned bool, enabled bool, originalValue string, change func(tuning, string)) {
-		switch {
-		case enabled:
-			change(next, "1")
-		case previouslyOwned && !docker:
-			change(next, originalValue)
-		}
-	}
 	if p.Restore != nil {
 		for name := range next {
+			if ipv6ForwardingKey(name) {
+				continue
+			}
 			if value, ok := p.Restore.Tuning[name]; ok {
-				if docker && value == "0" && (name == ipForward || strings.HasSuffix(name, ipv6Forward)) {
+				if docker && value == "0" && (name == ipForward || strings.HasPrefix(name, ipv4Conf) && strings.HasSuffix(name, "/forwarding")) {
 					continue
 				}
 				next[name] = value
 			}
 		}
-	} else {
-		previous := string(p.Before[forwardPath].Data)
-		ipv4, ipv6 := forwarding(p.Firewall)
-		applyForward(strings.Contains(previous, "net.ipv4.ip_forward"), ipv4, original.Tuning[ipForward], setIPv4Forward)
-		applyForward(strings.Contains(previous, "net.ipv6.conf.all.forwarding"), ipv6,
-			original.Tuning[ipv6Conf+"all"+ipv6Forward], setIPv6Forward)
+	} else if !docker && (p.Firewall == nil || !p.Firewall.natEnabled()) &&
+		strings.Contains(string(p.Before[forwardPath].Data), "net.ipv4.ip_forward") {
+		setIPv4Forward(next, original.Tuning[ipForward])
+	}
+	if p.Firewall != nil && p.Firewall.natEnabled() {
+		setIPv4Forward(next, "1")
 	}
 	if p.IPv6 != nil {
 		if _, ok := before[ipv6Conf+"all"+ipv6Disable]; !ok {
@@ -307,10 +326,6 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 		if !reflect.DeepEqual(now, p.Before) {
 			return errors.New("configuration changed since the preview. Refresh and try again")
 		}
-		if admin != nil && admin.Peer.Addr().Is6() && (p.IPv6 != nil && *p.IPv6 ||
-			p.Restore != nil && p.Restore.Tuning[ipv6Conf+"all"+ipv6Disable] == "1") {
-			return errors.New("use an IPv4 SSH login or the local console before disabling IPv6")
-		}
 		live, err := ownedLive(now[configPath].Data)
 		if err != nil {
 			return err
@@ -327,13 +342,25 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 		if err != nil {
 			return err
 		}
-		ipv4, ipv6 := forwarding(p.Firewall)
-		if ipv4 || ipv6 {
-			if err := checkForwardPath(items, p.Firewall.NAT, ipv6); err != nil {
+		var sshPorts []uint16
+		if admin != nil || p.Firewall != nil && len(p.Firewall.Forwards) > 0 {
+			sshPorts, err = protectingSSHPorts(admin)
+			if err != nil {
 				return err
 			}
 		}
-		if _, err := run(p.After[configPath].Data, "nft", "--check", "-f", "-"); err != nil {
+		if err := checkRuntimeFirewall(p.Firewall, sshPorts, items); err != nil {
+			return err
+		}
+		runtime := tableReset
+		if p.Firewall != nil {
+			runtime = p.Firewall.render(admin)
+		}
+		check := []byte(runtime)
+		if p.Restore == nil {
+			check = p.After[configPath].Data
+		}
+		if _, err := run(check, "nft", "--check", "-f", "-"); err != nil {
 			return err
 		}
 		kernel, err := readTuning()
@@ -348,6 +375,15 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 		if err != nil {
 			return err
 		}
+		disablingIPv6 := ipv6Disabling(kernel, target)
+		if disablingIPv6 {
+			if admin != nil && admin.Peer.Addr().Is6() {
+				return errors.New("use an IPv4 SSH login or the local console before disabling IPv6")
+			}
+			if err := checkIPv6Off(); err != nil {
+				return err
+			}
+		}
 		oldTuning, newTuning := tuningChanges(kernel, target)
 		enabled, err := bootEnabled()
 		if err != nil {
@@ -357,14 +393,10 @@ func startApply(p plan, admin *sshSession) (*pending, error) {
 			return errors.New("nftables.service enablement changed since the preview. Refresh and try again")
 		}
 		stamp := time.Now().UTC()
-		state := &pending{ID: stamp.Format(versionTime), RequiresSSH: p.RequiresSSH ||
-			p.Firewall != nil && p.Firewall.Deny && (len(live) == 0 || isLocked(live)),
+		state := &pending{ID: stamp.Format(versionTime), RequiresSSH: admin != nil &&
+			(sshChanged(previous, p.Firewall, sshPorts) || p.Firewall != nil && p.Firewall.Deny && (len(live) == 0 || isLocked(live))),
 			Before: now, After: p.After, OldRules: live, OldTuning: oldTuning, Session: admin,
 			BootBefore: p.BootBefore, BootAfter: p.BootAfter}
-		runtime := tableReset
-		if p.Firewall != nil {
-			runtime = p.Firewall.render(admin)
-		}
 		if err := writeHistory(historyEntry{ID: state.ID, Time: stamp, User: realUser(),
 			Summary: p.Summary, Status: "pending", Files: p.After, BootEnabled: &p.BootAfter, Tuning: target}); err != nil {
 			return err
@@ -447,6 +479,7 @@ func armRollback(p *pending) error {
 		"--on-active=60s", "--timer-property=AccuracySec=1s", "--property=Restart=on-failure",
 		"--property=RestartSec=5s", rollbackBinary, "__rollback", p.ID)
 	if err != nil {
+		cleanTimer(p.ID)
 		return errors.Join(err, removePending())
 	}
 	armed = true
@@ -467,8 +500,9 @@ func cleanTimer(id string) {
 	_, _ = run(nil, "systemctl", "stop", rollbackUnit(id)+".timer")
 }
 
-func confirmApply(admin *sshSession) error {
-	return locked(func() error {
+func confirmApply(admin *sshSession) (string, error) {
+	var notice string
+	err := locked(func() error {
 		p, err := currentPending()
 		if err != nil || p == nil {
 			if err == nil {
@@ -484,7 +518,7 @@ func confirmApply(admin *sshSession) error {
 			return errors.New("this apply is no longer awaiting confirmation")
 		}
 		if !canConfirm(p, admin) {
-			return errors.New("open a new SSH login and run sudo nwall confirm from that login")
+			return errors.New("open a new non-loopback SSH login and run sudo nwall confirm from that login")
 		}
 		current, err := currentFiles()
 		if err != nil {
@@ -525,20 +559,28 @@ func confirmApply(admin *sshSession) error {
 			p.Committed = false
 			return fail(err)
 		}
-		if err := updateHistory(p.ID, "confirmed"); err != nil {
+		if err := finishPending(p.ID, "confirmed"); err != nil {
 			return err // The timer retries finalizing an already committed apply.
 		}
-		if err := removePending(); err != nil {
-			return err
-		}
-		cleanTimer(p.ID)
+		notice = confirmationNotice(p, admin)
 		return nil
 	})
+	return notice, err
+}
+
+func confirmationNotice(p *pending, admin *sshSession) string {
+	if p.Session == nil || admin == nil {
+		return "Applied and saved for boot. SSH was not tested."
+	}
+	return "Applied and saved for boot."
 }
 
 func canConfirm(p *pending, admin *sshSession) bool {
-	return !p.RequiresSSH || admin != nil && p.ReadyTicks != 0 && admin.Started > p.ReadyTicks &&
-		(p.Session == nil || !p.Session.same(*admin))
+	if admin != nil && (admin.Peer.Addr().Unmap().IsLoopback() || admin.Local.Addr().Unmap().IsLoopback()) {
+		return false
+	}
+	return p.Session == nil || !p.RequiresSSH ||
+		admin != nil && p.ReadyTicks != 0 && admin.Started > p.ReadyTicks && !p.Session.same(*admin)
 }
 
 func rollback(id string) error {
@@ -556,10 +598,7 @@ func rollback(id string) error {
 
 func rollbackLocked(p *pending) error {
 	if p.Committed {
-		if err := updateHistory(p.ID, "confirmed"); err != nil {
-			return err
-		}
-		return removePending()
+		return finishPending(p.ID, "confirmed")
 	}
 	err := errors.Join(nftReplace(p.OldRules), writeTuning(p.OldTuning))
 	if p.WritingDisk {
@@ -571,10 +610,18 @@ func rollbackLocked(p *pending) error {
 	if err != nil {
 		return err // Leave the rollback service enough state to retry.
 	}
-	if err := updateHistory(p.ID, "rolled back"); err != nil {
+	return finishPending(p.ID, "rolled back")
+}
+
+func finishPending(id, status string) error {
+	if err := updateHistory(id, status); err != nil {
 		return err
 	}
-	return removePending()
+	if err := removePending(); err != nil {
+		return err
+	}
+	cleanTimer(id)
+	return nil
 }
 
 func ownedLive(config []byte) ([]byte, error) {

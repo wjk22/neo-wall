@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -109,11 +111,20 @@ func socketFDs(pid int) []string {
 		if err != nil {
 			continue
 		}
-		if inode, ok := strings.CutPrefix(target, "socket:["); ok {
-			inodes = append(inodes, strings.TrimSuffix(inode, "]"))
+		if inode := socketInode(target); inode != "" {
+			inodes = append(inodes, inode)
 		}
 	}
 	return inodes
+}
+
+func socketInode(link string) string {
+	inode, ok := strings.CutPrefix(link, "socket:[")
+	if !ok {
+		return ""
+	}
+	inode, _ = strings.CutSuffix(inode, "]")
+	return inode
 }
 
 func resolveOwners(inodes map[string]bool) map[string][]string {
@@ -156,23 +167,40 @@ func (s sshSession) same(other sshSession) bool {
 	return s.Inode == other.Inode || s.Local == other.Local && s.Peer == other.Peer
 }
 
+func sshProcessName(name string) bool {
+	return name == "sshd" || name == "sshd-session" || name == "sshd-auth"
+}
+
+func sshExecutable(link string) bool {
+	switch strings.TrimSuffix(link, " (deleted)") {
+	case "/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/lib/openssh/sshd-auth":
+		return true
+	}
+	return false
+}
+
+type sshProcess struct {
+	started uint64
+	stdin   string
+	inodes  []string
+}
+
 func activeSSH() (*sshSession, error) {
-	var sshd []process
+	var sshd []sshProcess
 	for pid := os.Getppid(); pid > 1; {
 		p, err := readProcess(pid)
 		if err != nil {
 			return nil, err
 		}
-		if p.Name == "sshd" || p.Name == "sshd-session" || p.Name == "sshd-auth" {
+		if sshProcessName(p.Name) {
 			exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-			switch exe {
-			case "/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/lib/openssh/sshd-auth":
-				sshd = append(sshd, p)
-			default:
-				// Task comm is writable by its owner. Only trust the Debian executable.
-				if err != nil {
-					return nil, fmt.Errorf("cannot verify the parent SSH process: %w", err)
-				}
+			if err != nil {
+				return nil, fmt.Errorf("cannot verify the parent SSH process: %w", err)
+			}
+			// Task comm is writable by its owner. Only trust the Debian executable.
+			if sshExecutable(exe) {
+				link, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
+				sshd = append(sshd, sshProcess{p.Started, socketInode(link), socketFDs(pid)})
 			}
 		}
 		pid = p.PPID
@@ -184,32 +212,87 @@ func activeSSH() (*sshSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	session, err := selectSSHTransport(sshd, sockets, nil)
+	if errors.Is(err, errAmbiguousSSH) {
+		if ports, portErr := sshListeningPorts(); portErr == nil {
+			return selectSSHTransport(sshd, sockets, ports)
+		}
+	}
+	return session, err
+}
+
+var errAmbiguousSSH = errors.New("multiple established sockets match the parent SSH transport")
+
+func selectSSHTransport(sshd []sshProcess, sockets []socket, listenPorts []uint16) (*sshSession, error) {
 	established := make(map[string]socket)
 	for _, s := range sockets {
 		if s.State == "01" {
 			established[s.Inode] = s
 		}
 	}
-	var found *sshSession
+	// OpenSSH passes the accepted socket to sshd-session on stdin. The
+	// unprivileged session process can hold additional TCP tunnel sockets.
+	transport := ""
 	for _, p := range sshd {
-		for _, inode := range socketFDs(p.PID) {
-			s, ok := established[inode]
-			if !ok {
+		if _, ok := established[p.stdin]; ok {
+			if transport != "" && transport != p.stdin {
+				return nil, errors.New("the parent SSH processes disagree on their transport")
+			}
+			transport = p.stdin
+		}
+	}
+	if transport == "" {
+		// Older sshd setups may no longer hold the transport on stdin.
+		// The privileged monitor still shares it with the session process.
+		var shared map[string]bool
+		for _, p := range sshd {
+			owned := make(map[string]bool)
+			for _, inode := range p.inodes {
+				if _, ok := established[inode]; ok {
+					owned[inode] = true
+				}
+			}
+			if len(owned) == 0 {
 				continue
 			}
-			session := sshSession{s.Local, s.Peer, inode, p.Started}
-			if found != nil && !found.same(session) {
-				return nil, errors.New("multiple established sockets belong to the parent SSH process")
+			if shared == nil {
+				shared = owned
+				continue
 			}
-			if found == nil || session.Started < found.Started {
-				found = &session
+			for inode := range shared {
+				if !owned[inode] {
+					delete(shared, inode)
+				}
+			}
+		}
+		if len(shared) > 1 {
+			for inode := range shared {
+				if slices.Contains(listenPorts, established[inode].Local.Port()) {
+					if transport != "" {
+						return nil, errAmbiguousSSH
+					}
+					transport = inode
+				}
+			}
+			if transport == "" {
+				return nil, errAmbiguousSSH
+			}
+		} else if len(shared) == 0 {
+			return nil, errors.New("the parent SSH transport could not be verified")
+		} else {
+			for inode := range shared {
+				transport = inode
 			}
 		}
 	}
-	if found == nil {
-		return nil, errors.New("an SSH parent was found but its connection could not be verified")
+	s := established[transport]
+	started := ^uint64(0)
+	for _, p := range sshd {
+		if p.stdin == transport || slices.Contains(p.inodes, transport) {
+			started = min(started, p.started)
+		}
 	}
-	return found, nil
+	return &sshSession{s.Local, s.Peer, transport, started}, nil
 }
 
 func uptimeTicks() (uint64, error) {
@@ -257,6 +340,99 @@ func detectedSSHPort(peer *sshSession) uint16 {
 		}
 	}
 	return 22
+}
+
+func sshListeningPorts() ([]uint16, error) {
+	sockets, err := procSockets("tcp")
+	if err != nil {
+		return nil, err
+	}
+	listeners, established := map[string]uint16{}, map[string]uint16{}
+	for _, s := range sockets {
+		switch {
+		case s.listening():
+			listeners[s.Inode] = s.Local.Port()
+		case s.State == "01":
+			established[s.Inode] = s.Local.Port()
+		}
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var ports []uint16
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		name, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
+		if err != nil || !sshProcessName(strings.TrimSpace(string(name))) {
+			continue
+		}
+		exe, err := os.Readlink(filepath.Join("/proc", entry.Name(), "exe"))
+		if err != nil || !sshExecutable(exe) {
+			continue
+		}
+		for _, inode := range socketFDs(pid) {
+			if p := listeners[inode]; p != 0 {
+				ports = append(ports, p)
+			}
+		}
+		// A connection can outlive a restarted or socket-activated listener.
+		link, _ := os.Readlink(filepath.Join("/proc", entry.Name(), "fd", "0"))
+		if p := established[socketInode(link)]; p != 0 {
+			ports = append(ports, p)
+		}
+	}
+	// ssh.socket can own the actual listening socket before sshd starts.
+	if out, err := run(nil, "systemctl", "show", "-p", "ActiveState", "-p", "Listen", "ssh.socket"); err == nil {
+		ports = append(ports, socketActivatedSSHPorts(string(out), listeners)...)
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports), nil
+}
+
+func protectingSSHPorts(admin *sshSession) ([]uint16, error) {
+	ports, err := sshListeningPorts()
+	if err == nil && admin != nil {
+		ports = append(ports, admin.Local.Port())
+	}
+	return ports, err
+}
+
+func socketActivatedSSHPorts(data string, listeners map[string]uint16) []uint16 {
+	var active bool
+	var sockets string
+	for _, line := range strings.Split(data, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "ActiveState":
+			active = value == "active"
+		case "Listen":
+			sockets = value
+		}
+	}
+	if !active {
+		return nil
+	}
+	var ports []uint16
+	fields := strings.Fields(sockets)
+	listening := slices.Collect(maps.Values(listeners))
+	for i := 1; i < len(fields); i++ {
+		if fields[i] != "(Stream)" {
+			continue
+		}
+		_, value, err := net.SplitHostPort(fields[i-1])
+		if err != nil {
+			continue
+		}
+		p, err := parsePort(value)
+		if err == nil && slices.Contains(listening, p.Number) {
+			ports = append(ports, p.Number)
+		}
+	}
+	return ports
 }
 
 func interfaceExists(name string) bool {

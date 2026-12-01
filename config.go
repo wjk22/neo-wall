@@ -85,29 +85,76 @@ func (f firewall) validate() error {
 		}
 		seen[p] = true
 	}
-	clear(seen)
+	if len(f.Forwards) > 0 && !f.natEnabled() {
+		return errors.New("enable NAT before adding port forwards")
+	}
 	for _, forward := range f.Forwards {
 		address := forward.Target.Addr()
-		if !validPort(forward.Listen) || seen[forward.Listen] || !forward.Target.IsValid() ||
-			forward.Target.Port() == 0 || !address.IsGlobalUnicast() || address.Zone() != "" ||
-			address.Is4In6() {
-			return fmt.Errorf("invalid or duplicate port forward %s to %s", forward.Listen, forward.Target)
+		if !validPort(forward.Listen) || !address.Is4() || !address.IsGlobalUnicast() || forward.Target.Port() == 0 {
+			return fmt.Errorf("port forward %s needs a unicast IPv4 address and destination port", forward.Listen)
+		}
+		if seen[forward.Listen] {
+			return fmt.Errorf("port forward %s conflicts with an open port or another forward", forward.Listen)
 		}
 		seen[forward.Listen] = true
-	}
-	if f.SSH && seen[port{"tcp", f.SSHPort}] {
-		return errors.New("a port forward cannot replace the SSH listener")
+		if f.SSH && forward.Listen == (port{"tcp", f.SSHPort}) {
+			return fmt.Errorf("port forward %s conflicts with the configured SSH allowance", forward.Listen)
+		}
 	}
 	return nil
 }
 
-func (f firewall) touchesSSH(previous firewall) bool {
-	return f.Deny != previous.Deny || f.SSH != previous.SSH ||
-		f.SSHPort != previous.SSHPort || f.SSHSource != previous.SSHSource ||
-		slices.Contains(f.Ports, port{"tcp", f.SSHPort}) != slices.Contains(previous.Ports, port{"tcp", previous.SSHPort})
+func (f firewall) natEnabled() bool {
+	return f.NAT != (natPair{})
+}
+
+func (f firewall) checkForwardBindings(sshPorts []uint16, docker []dockerContainer) error {
+	for _, forward := range f.Forwards {
+		p := forward.Listen
+		if p.Protocol == "tcp" && slices.Contains(sshPorts, p.Number) {
+			return fmt.Errorf("port forward %s conflicts with an sshd listener or active SSH transport", p)
+		}
+		for _, container := range docker {
+			if slices.ContainsFunc(container.Ports, func(published dockerPort) bool {
+				return published.PublicPort == p.Number && published.Type == p.Protocol
+			}) {
+				return fmt.Errorf("port forward %s conflicts with a Docker published port", p)
+			}
+		}
+	}
+	return nil
+}
+
+func (f firewall) touchesSSH(previous firewall, sshPorts []uint16) bool {
+	if f.Deny != previous.Deny || f.SSH != previous.SSH ||
+		f.SSHPort != previous.SSHPort || f.SSHSource != previous.SSHSource {
+		return true
+	}
+	for _, number := range append(slices.Clone(sshPorts), f.SSHPort) {
+		p := port{"tcp", number}
+		if slices.Contains(f.Ports, p) != slices.Contains(previous.Ports, p) ||
+			f.forwardTarget(p) != previous.forwardTarget(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f firewall) forwardTarget(p port) netip.AddrPort {
+	for _, forward := range f.Forwards {
+		if forward.Listen == p {
+			return forward.Target
+		}
+	}
+	return netip.AddrPort{}
 }
 
 func (f firewall) render(peer *sshSession) string {
+	return f.renderRules(peer, false)
+}
+
+// Use the historical format only to recognize a managed block saved by 0.1.2.
+func (f firewall) renderRules(peer *sshSession, legacy bool) string {
 	var b strings.Builder
 	b.WriteString(tableReset)
 	b.WriteString("table inet nwall {\n")
@@ -152,25 +199,33 @@ func (f firewall) render(peer *sshSession) string {
 	fmt.Fprintf(&b, "\t\tjump %s_port\n\t}\n", policy)
 	b.WriteString("\tchain output { type filter hook output priority filter; policy accept; }\n")
 
-	if f.NAT != (natPair{}) {
+	if f.natEnabled() {
 		fmt.Fprintf(&b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
-		fmt.Fprintf(&b, "\t\tiifname %q oifname %q ct state established,related accept\n", f.NAT.WAN, f.NAT.LAN)
+		ipv4 := "meta nfproto ipv4 "
+		if legacy {
+			ipv4 = ""
+		}
+		fmt.Fprintf(&b, "\t\t%siifname %q oifname %q ct state established,related accept\n", ipv4, f.NAT.WAN, f.NAT.LAN)
 		for _, forward := range f.Forwards {
+			family := "ip"
+			if legacy {
+				family = addressFamily(forward.Target.Addr())
+			}
 			fmt.Fprintf(&b, "\t\tiifname %q oifname %q ct status dnat %s daddr %s %s dport %d ct original proto-dst %d accept\n",
-				f.NAT.WAN, f.NAT.LAN, addressFamily(forward.Target.Addr()), forward.Target.Addr(),
+				f.NAT.WAN, f.NAT.LAN, family, forward.Target.Addr(),
 				forward.Listen.Protocol, forward.Target.Port(), forward.Listen.Number)
 		}
-		fmt.Fprintf(&b, "\t\tiifname %q oifname %q ct state new drop\n", f.NAT.WAN, f.NAT.LAN)
+		fmt.Fprintf(&b, "\t\t%siifname %q oifname %q ct state new drop\n", ipv4, f.NAT.WAN, f.NAT.LAN)
 		b.WriteString("\t}\n")
 		fmt.Fprintf(&b, "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"+
 			"\t\tmeta nfproto ipv4 iifname %q oifname %q masquerade\n\t}\n", f.NAT.LAN, f.NAT.WAN)
 	}
-	if len(f.Forwards) > 0 {
+	if len(f.Forwards) > 0 && (legacy || f.natEnabled()) {
 		b.WriteString("\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat + 5; policy accept;\n")
 		for _, forward := range f.Forwards {
-			family, protocol := addressFamily(forward.Target.Addr()), "ipv4"
-			if family == "ip6" {
-				protocol = "ipv6"
+			family, protocol := "ip", "ipv4"
+			if legacy && forward.Target.Addr().Is6() {
+				family, protocol = "ip6", "ipv6"
 			}
 			fmt.Fprintf(&b, "\t\tmeta nfproto %s fib daddr type local %s dport %d counter dnat %s to %s\n",
 				protocol, forward.Listen.Protocol, forward.Listen.Number, family, forward.Target)
@@ -204,11 +259,15 @@ func managed(f *firewall) ([]byte, error) {
 	if err := f.validate(); err != nil {
 		return nil, err
 	}
+	return managedBlock(f, false)
+}
+
+func managedBlock(f *firewall, legacy bool) ([]byte, error) {
 	settings, err := json.Marshal(f)
 	if err != nil {
 		return nil, err
 	}
-	return []byte(blockStart + "# nwall " + string(settings) + "\n" + f.render(nil) + blockEnd), nil
+	return []byte(blockStart + "# nwall " + string(settings) + "\n" + f.renderRules(nil, legacy) + blockEnd), nil
 }
 
 func splitConfig(data []byte) (foreign []byte, f *firewall, owned bool, err error) {
@@ -229,9 +288,15 @@ func splitConfig(data []byte) (foreign []byte, f *firewall, owned bool, err erro
 		if !ok || !marked || json.Unmarshal(value, &parsed) != nil {
 			return nil, nil, false, errors.New("cannot read the nwall settings in /etc/nftables.conf")
 		}
-		expected, err := managed(&parsed)
-		if err != nil || !bytes.Equal(expected, data[start:after]) {
-			return nil, nil, false, errors.New("the nwall block in /etc/nftables.conf was edited")
+		expected, err := managedBlock(&parsed, false)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if !bytes.Equal(expected, data[start:after]) {
+			legacy, err := managedBlock(&parsed, true)
+			if err != nil || !bytes.Equal(legacy, data[start:after]) {
+				return nil, nil, false, errors.New("the nwall block in /etc/nftables.conf was edited")
+			}
 		}
 		f = &parsed
 	}

@@ -4,7 +4,7 @@ nwall is a terminal firewall for Debian. It manages nftables rules for inbound t
 
 ## Build and install
 
-Build with Go 1.25 or newer. The target host needs Debian's `nftables` package and systemd.
+Build with Go 1.25 or newer. The target host needs Debian's `nftables` and `iproute2` packages and systemd.
 
 ```sh
 make build
@@ -18,19 +18,19 @@ The installer shows the deployment target and waits for confirmation. It copies 
 
 Use the arrow keys to navigate, Enter to edit or select, and Space to toggle. Apply shows a plain-language preview and opens the nftables diff with D. Changes are active for 60 seconds while they await confirmation. The saved boot files are updated on confirmation. A transient systemd timer restores the previous running rules and affected kernel settings if the session drops or confirmation expires.
 
-A change to the default inbound policy or SSH access requires a fresh authenticated SSH connection. Open that connection after applying, then run `sudo nwall confirm`. The original SSH connection and multiplexed channels on that connection cannot confirm that apply.
+When you start an apply over SSH, a change to the default inbound policy or SSH access requires a fresh authenticated connection from a non-loopback address. Open that connection after applying, then run `sudo nwall confirm`. From the console or a Neo Remote shell you can confirm locally, and nwall reports that SSH was not tested.
 
-`sudo nwall status` prints current state. `nwall open 443`, `nwall nat LAN WAN`, and `nwall ipv6 off|on` use the same preview and rollback mechanism as the screen. `nwall lock` is temporary. `nwall flush` immediately unloads nwall's table, and `nwall init` loads the saved boot config.
+`sudo nwall status` prints current state. `nwall open 443`, `nwall nat LAN WAN`, and `nwall ipv6 off|on` use the same preview and rollback mechanism as the screen. IPv6 stays on if a static global IPv6 address is present. `nwall lock` is temporary and preserves established SSH connections to the listening ports if the initiating session cannot be identified. `nwall flush` unloads nwall's table, and `nwall init` reloads the managed block.
 
-The original config is kept byte for byte in `/etc/nwall/history/original`. Restoring a version goes through Apply. The active boot file omits a global flush, including when restoring the original. Apply and flush operate only on `inet nwall`; Docker and fail2ban keep their own tables.
+History keeps the original boot file in `/etc/nwall/history/original`. Restoring it puts those exact bytes back and removes the live nwall table. Other versions can be restored when their non-nwall content matches the current file. Apply, flush and init operate only on `inet nwall`.
 
-The Ports tab shows what the host firewall can establish from its current rules. Upstream reachability is outside that view. Docker publishing can bypass host input rules. NAT needs a working forwarding policy and refuses to enable when a foreign base chain defaults to dropping the relevant family.
+The Ports tab shows what the host firewall can establish from its current rules. Upstream reachability is outside that view. Docker publishing can bypass host input rules. Port forwards require NAT and an IPv4 destination. An open port, SSH listener or Docker published port cannot also be forwarded. NAT refuses to enable while a foreign IPv4 forward chain defaults to dropping traffic.
 
 ## Tests
 
 ```sh
 go test ./...
-NWALL_TEST_NETNS=1 go test -run TestNamespaceRules -v
+NWALL_TEST_NETNS=1 go test -run 'Test(NamespaceRules|InlineRollbackStopsTimer)' -v
 ```
 
 The namespace check loads the generated rules in a fresh network namespace. Run live apply, rollback and reboot checks on a disposable Debian 13 VM.

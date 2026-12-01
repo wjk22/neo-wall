@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -29,7 +30,7 @@ const usage = `Usage: nwall [command]
   nwall confirm         Confirm a pending apply
   nwall lock            Temporarily block inbound connections
   nwall flush           Unload nwall's active rules
-  nwall init            Load the saved Debian boot rules
+  nwall init            Load the saved nwall rules
   nwall install         Install the binary in /usr/local/bin
   nwall --version       Print the build version
 `
@@ -67,21 +68,21 @@ func dispatch(args []string) error {
 		}
 		return install()
 	}
-	admin, err := activeSSH()
-	if err != nil {
-		return err
-	}
+	admin, sshErr := activeSSH()
 	if len(args) == 0 {
-		_, err := tea.NewProgram(newUI(admin)).Run()
+		_, err := tea.NewProgram(newUI(admin, sshErr)).Run()
 		return err
 	}
 	command, parameters := args[0], args[1:]
+	if sshErr != nil && !allowsUncertainSSH(command) {
+		return sshErr
+	}
 	switch command {
 	case "status", "flush", "init", "lock", "confirm":
 		if len(parameters) != 0 {
 			return fmt.Errorf("usage: nwall %s", command)
 		}
-		fmt.Println(sessionText(admin))
+		fmt.Println(sshSessionText(admin, sshErr))
 		return runCommand(command, admin)
 	case "open", "nat", "ipv6":
 		return planCommand(command, parameters, admin)
@@ -90,15 +91,24 @@ func dispatch(args []string) error {
 	}
 }
 
+func allowsUncertainSSH(command string) bool {
+	switch command {
+	case "status", "flush", "init", "lock":
+		return true
+	}
+	return false
+}
+
 func runCommand(command string, admin *sshSession) error {
 	var err error
 	switch command {
 	case "status":
 		return status()
 	case "confirm":
-		err = confirmApply(admin)
+		var notice string
+		notice, err = confirmApply(admin)
 		if err == nil {
-			fmt.Println("Applied and saved for boot.")
+			fmt.Println(notice)
 		}
 	case "flush":
 		err = flush()
@@ -106,9 +116,9 @@ func runCommand(command string, admin *sshSession) error {
 			fmt.Println("The host is now unprotected by nwall. Run nwall init to reload the saved rules.")
 		}
 	case "init":
-		err = initialize()
+		err = initialize(admin)
 		if err == nil {
-			fmt.Println("Saved firewall state loaded.")
+			fmt.Println("Saved nwall rules loaded.")
 		}
 	case "lock":
 		err = temporaryLock(admin)
@@ -124,6 +134,13 @@ func sessionText(admin *sshSession) string {
 		return "No SSH session detected."
 	}
 	return fmt.Sprintf("SSH session from %s.", admin.Peer.Addr())
+}
+
+func sshSessionText(admin *sshSession, err error) string {
+	if err != nil {
+		return "SSH session could not be verified."
+	}
+	return sessionText(admin)
 }
 
 func status() error {
@@ -204,7 +221,7 @@ func planCommand(command string, args []string, admin *sshSession) error {
 		ipv6 = &disabled
 		summary = "Turn IPv6 " + args[0]
 	}
-	p, err := newPlan(&f, ipv6, nil, summary)
+	p, err := newPlan(&f, ipv6, nil, summary, admin)
 	if err != nil {
 		return err
 	}
@@ -235,7 +252,7 @@ func planCommand(command string, args []string, admin *sshSession) error {
 		return err
 	}
 	if state.RequiresSSH {
-		fmt.Println("Applied temporarily. Open a new SSH login within 60 seconds and run sudo nwall confirm there.")
+		fmt.Println("Applied temporarily. Open a new non-loopback SSH login within 60 seconds and run sudo nwall confirm there.")
 		return nil
 	}
 	fmt.Print("Keep the change [y] within 60 seconds, or let it roll back [Enter]? ")
@@ -244,10 +261,11 @@ func planCommand(command string, args []string, admin *sshSession) error {
 		fmt.Println("The change will roll back automatically.")
 		return err
 	}
-	if err := confirmApply(admin); err != nil {
+	notice, err := confirmApply(admin)
+	if err != nil {
 		return err
 	}
-	fmt.Println("Applied and saved for boot.")
+	fmt.Println(notice)
 	return nil
 }
 
@@ -318,7 +336,7 @@ func flush() error {
 	})
 }
 
-func initialize() error {
+func initialize(admin *sshSession) error {
 	return locked(func() error {
 		if err := noPending(); err != nil {
 			return err
@@ -327,25 +345,43 @@ func initialize() error {
 		if err != nil {
 			return err
 		}
-		live, err := ownedLive(cfg.Data)
+		if _, err := ownedLive(cfg.Data); err != nil {
+			return err
+		}
+		f, rules, err := initializationRules(cfg.Data)
 		if err != nil {
 			return err
 		}
-		_, _, owned, err := splitConfig(cfg.Data)
-		if err != nil {
-			return err
+		if f != nil && f.natEnabled() {
+			items, err := nftRules()
+			if err != nil {
+				return err
+			}
+			var sshPorts []uint16
+			if len(f.Forwards) > 0 {
+				sshPorts, err = protectingSSHPorts(admin)
+				if err != nil {
+					return err
+				}
+			}
+			if err := checkRuntimeFirewall(f, sshPorts, items); err != nil {
+				return err
+			}
 		}
-		if !owned && isLocked(live) {
-			// A temporary lock can precede adoption of the boot file. At
-			// that point there are no saved nwall rules to reinstate.
-			return nftReplace(nil)
-		}
-		if _, err := sanitizeConfig(cfg.Data, false); err != nil {
-			return err
-		}
-		_, err = run(nil, "nft", "-f", configPath)
+		_, err = run(rules, "nft", "-f", "-")
 		return err
 	})
+}
+
+func initializationRules(config []byte) (*firewall, []byte, error) {
+	_, f, _, err := splitConfig(config)
+	if f == nil || err != nil {
+		return nil, []byte(tableReset), err
+	}
+	if err := f.validate(); err != nil {
+		return nil, nil, err
+	}
+	return f, []byte(f.render(nil)), nil
 }
 
 func temporaryLock(admin *sshSession) error {
@@ -363,20 +399,37 @@ func temporaryLock(admin *sshSession) error {
 		if _, err := keepOriginal(before, nil); err != nil {
 			return err
 		}
-		var rules strings.Builder
-		rules.WriteString(tableReset + "table inet nwall {\n")
-		rules.WriteString("  chain lock_ingress {\n    type filter hook prerouting priority -150; policy accept;\n")
-		rules.WriteString("    iifname \"lo\" accept\n")
-		if admin != nil {
-			fmt.Fprintf(&rules, "    %s ct state established accept\n", admin.inputMatch())
+		var sshPorts []uint16
+		if admin == nil {
+			sshPorts, err = sshListeningPorts()
+			if err != nil {
+				return err
+			}
 		}
-		rules.WriteString("    ct direction reply ct state established,related accept\n")
-		rules.WriteString("    meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n")
-		rules.WriteString("    fib daddr type local drop comment \"nwall temporary lock\"\n  }\n")
-		rules.WriteString("  chain output { type filter hook output priority filter; policy accept; }\n}\n")
-		_, err = run([]byte(rules.String()), "nft", "-f", "-")
+		_, err = run(lockRules(admin, sshPorts), "nft", "-f", "-")
 		return err
 	})
+}
+
+func lockRules(admin *sshSession, sshPorts []uint16) []byte {
+	var rules strings.Builder
+	rules.WriteString(tableReset + "table inet nwall {\n")
+	rules.WriteString("  chain lock_ingress {\n    type filter hook prerouting priority -150; policy accept;\n")
+	rules.WriteString("    iifname \"lo\" accept\n")
+	if admin != nil {
+		fmt.Fprintf(&rules, "    %s ct state established accept\n", admin.inputMatch())
+	} else if len(sshPorts) > 0 {
+		ports := make([]string, 0, len(sshPorts))
+		for _, number := range slices.Compact(slices.Sorted(slices.Values(sshPorts))) {
+			ports = append(ports, fmt.Sprint(number))
+		}
+		fmt.Fprintf(&rules, "    fib daddr type local tcp dport { %s } ct direction original ct state established accept\n", strings.Join(ports, ", "))
+	}
+	rules.WriteString("    ct direction reply ct state established,related accept\n")
+	rules.WriteString("    meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n")
+	rules.WriteString("    fib daddr type local drop comment \"nwall temporary lock\"\n  }\n")
+	rules.WriteString("  chain output { type filter hook output priority filter; policy accept; }\n}\n")
+	return []byte(rules.String())
 }
 
 func sourceName(source netip.Prefix) string {
