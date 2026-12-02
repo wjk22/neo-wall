@@ -39,14 +39,14 @@ func (u *ui) toggleRelay(kind string) {
 	}
 }
 
-func (u *ui) toggleDockerBlock(value string) {
+func (u *ui) changeDockerBlock(value string, removeOnly bool) {
 	binding, ok := parseDockerBinding(value)
 	if !ok {
 		return
 	}
 	if i := slices.Index(u.draft.DockerBlocks, binding); i >= 0 {
 		u.draft.DockerBlocks = without(u.draft.DockerBlocks, i)
-	} else {
+	} else if !removeOnly {
 		u.draft.DockerBlocks = append(u.draft.DockerBlocks, binding)
 	}
 }
@@ -88,7 +88,7 @@ func (u *ui) dockerMappingText(c dockerContainer, m dockerMapping) (string, bool
 	if relay {
 		address = fmt.Sprintf("Neo Remote relay · %d · %s", m.Host.Port(), address)
 	}
-	verdict := "open"
+	verdict := "published · may bypass host input"
 	switch {
 	case m.Host.Addr().IsLoopback():
 		verdict = "local only"
@@ -99,11 +99,11 @@ func (u *ui) dockerMappingText(c dockerContainer, m dockerMapping) (string, bool
 		if proxy, ok := u.view.Docker.ProxyAccess[m.dockerBinding]; ok {
 			switch proxy {
 			case "Allowed by host firewall":
-				verdict = "open via Docker proxy"
+				verdict = "published · host input allows the Docker proxy"
 			case "Blocked":
 				verdict = "blocked by host input"
 			default:
-				verdict = strings.ToLower(proxy)
+				verdict = "published · " + strings.ToLower(proxy)
 			}
 		}
 	}
@@ -191,7 +191,7 @@ func (u *ui) dockerList() screen {
 			found = found || slices.ContainsFunc(c.published(), func(m dockerMapping) bool { return m.dockerBinding == b })
 		}
 		if !found {
-			rows = append(rows, row{ID: "docker-port", Key: b.String(), Text: "Outside block · " + b.String() + " · no active mapping"})
+			rows = append(rows, row{ID: "docker-port", Key: b.String(), Text: "Host-port block · " + b.String() + " · no active Docker mapping"})
 		}
 	}
 	return screen{rows: append(rows, u.pendingRows()...), keys: "↑ ↓ Move · Enter Details · " + keysBrowse}
@@ -259,9 +259,14 @@ func (u *ui) dockerNetworkScreen(id, keys string) screen {
 func (u *ui) dockerPortScreen(key, keys string) screen {
 	id, value, mapping := strings.Cut(key, " ")
 	if !mapping {
-		return screen{rows: []row{dockerInfoRow("Outside block · " + key), {
-			ID: "docker-toggle", Key: key, Text: "Remove outside block",
-		}}, keys: keys}
+		rows := []row{dockerInfoRow("Host-port block · " + key),
+			dockerInfoRow("Matches incoming traffic to this host address family, protocol and port.")}
+		if binding, ok := parseDockerBinding(key); ok && slices.Contains(u.draft.DockerBlocks, binding) {
+			rows = append(rows, row{ID: "docker-remove", Key: key, Text: "Remove outside block"})
+		} else {
+			rows = append(rows, dockerInfoRow("Outside block removed from the proposal."))
+		}
+		return screen{rows: rows, keys: keys}
 	}
 	c := u.dockerContainer(id)
 	if c != nil {

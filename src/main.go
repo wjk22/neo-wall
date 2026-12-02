@@ -175,78 +175,86 @@ func status() error {
 	return nil
 }
 
-func readFirewall(admin *sshSession) (firewall, error) {
+func readSavedFirewall() (*firewall, error) {
 	file, err := readFile(configPath)
 	if err != nil {
-		return firewall{}, err
+		return nil, err
 	}
 	_, f, _, err := splitConfig(file.Data)
-	if err != nil {
-		return firewall{}, err
-	}
-	if f == nil {
-		return defaults(detectedSSHPort(admin)), nil
-	}
-	return *f, nil
+	return f, err
 }
 
-func planCommand(command string, args []string, login loginSession) error {
-	f, err := readFirewall(login.ssh)
-	if err != nil {
-		return err
-	}
-	var ipv6 *bool
-	summary := ""
+func commandProposal(command string, args []string, saved *firewall, admin *sshSession, relay relayView) (plan, error) {
+	f := firewallProposal(saved, admin, relay)
+	p := plan{Firewall: &f}
 	switch command {
 	case "open":
 		if len(args) != 1 {
-			return errors.New("usage: nwall open PORT")
+			return plan{}, errors.New("usage: nwall open PORT")
 		}
-		p, err := parsePort(args[0])
+		service, err := parsePort(args[0])
 		if err != nil {
-			return err
+			return plan{}, err
 		}
-		for _, x := range f.Ports {
-			if x == p {
-				fmt.Printf("%s is already listed in the saved open ports.\n", p)
-				return nil
-			}
+		if saved != nil && (slices.Contains(saved.Ports, service) ||
+			slices.ContainsFunc(saved.Relay, func(r relayRule) bool { return r.Enabled && r.service() == service })) {
+			return plan{Summary: fmt.Sprintf("%s is already listed in the saved open ports.", service)}, nil
 		}
-		i := slices.IndexFunc(f.Relay, func(r relayRule) bool { return r.service() == p })
+		i := slices.IndexFunc(f.Relay, func(r relayRule) bool { return r.service() == service })
 		if i >= 0 {
-			if f.Relay[i].Enabled {
-				fmt.Printf("%s is already listed in the saved open ports.\n", p)
-				return nil
-			}
 			f.Relay[i].Enabled = true
 		} else {
-			f.Ports = append(f.Ports, p)
+			f.Ports = append(f.Ports, service)
 		}
-		summary = "Open " + p.String()
+		p.Summary = "Open " + service.String()
 	case "nat":
 		if len(args) != 2 {
-			return errors.New("usage: nwall nat LAN WAN")
+			return plan{}, errors.New("usage: nwall nat LAN WAN")
 		}
 		f.NAT = natPair{args[0], args[1]}
-		summary = "Enable NAT from " + args[0] + " to " + args[1]
+		p.Summary = "Enable NAT from " + args[0] + " to " + args[1]
 	case "ipv6":
 		if len(args) != 1 || args[0] != "off" && args[0] != "on" {
-			return errors.New("usage: nwall ipv6 off|on")
+			return plan{}, errors.New("usage: nwall ipv6 off|on")
 		}
 		disabled := args[0] == "off"
-		ipv6 = &disabled
-		summary = "Turn IPv6 " + args[0]
+		p.IPv6 = &disabled
+		p.Summary = "Turn IPv6 " + args[0]
 	}
-	p, err := newPlan(&f, ipv6, nil, summary, login)
+	return p, nil
+}
+
+func writePlanPreview(w io.Writer, p plan) {
+	fmt.Fprintln(w, p.Summary)
+	if p.RelayWarning != "" {
+		fmt.Fprintln(w, "  Warning:", p.RelayWarning)
+	}
+	for _, change := range p.Changes {
+		fmt.Fprintln(w, "  "+change)
+	}
+}
+
+func planCommand(command string, args []string, login loginSession) error {
+	saved, err := readSavedFirewall()
+	if err != nil {
+		return err
+	}
+	relay := inspectRelay()
+	proposal, err := commandProposal(command, args, saved, login.ssh, relay)
+	if err != nil {
+		return err
+	}
+	if proposal.Firewall == nil {
+		fmt.Println(proposal.Summary)
+		return nil
+	}
+	p, err := newPlan(proposal.Firewall, proposal.IPv6, nil, proposal.Summary, login, relay)
 	if err != nil {
 		return err
 	}
 	fmt.Println(sshSessionText(login, nil))
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Println(summary)
-	for _, change := range p.Changes {
-		fmt.Println("  " + change)
-	}
+	writePlanPreview(os.Stdout, p)
 	for {
 		fmt.Print("Apply [y], view nft diff [d], or cancel [Enter]? ")
 		answer, err := answer(reader)
@@ -368,13 +376,13 @@ func initialize(admin *sshSession) error {
 		if err != nil {
 			return err
 		}
-		if f != nil && f.natEnabled() {
+		if f != nil && (f.natEnabled() || len(f.DockerBlocks) != 0) {
 			items, err := nftRules()
 			if err != nil {
 				return err
 			}
 			var sshPorts []uint16
-			if len(f.Forwards) > 0 {
+			if f.needsSSHPorts() {
 				sshPorts, err = protectingSSHPorts(admin)
 				if err != nil {
 					return err

@@ -42,9 +42,9 @@ The installation option enables the sshd jail with the systemd journal and nftab
 
 ## Docker and Neo Remote
 
-The Docker tab shows the firewall backend, containers, networks and subnets, and the bind addresses of published ports. Host-network containers show their listeners and the host firewall verdict. Open a warned binding to queue a block or see the Compose syntax for binding it to loopback. A block matches inbound traffic to the published address family and port before Docker redirects it. It goes through the normal preview, confirmation and rollback flow. Direct connections between containers and connections from the Docker host still work.
+The Docker tab shows the firewall backend, containers, networks and subnets, and the bind addresses of published ports. Host-network containers show their listeners and the host firewall verdict. Open a warned binding to queue a block or see the Compose syntax for binding it to loopback. A block matches inbound traffic to the host address family, protocol and port before Docker redirects it. It goes through the normal preview, confirmation and rollback flow. A block that conflicts with a host allowance, relay entry, IPv4 forward or SSH port must be removed explicitly. Direct connections between containers and connections from the Docker host still work.
 
-The firewall proposal includes the configured public TCP port of a host-network Neo Remote relay, its HTTPS admin port in IP-only mode, and HTTP/HTTPS for its host-network Caddy service when used. v previews those openings and a applies them. Space toggles a named entry in Firewall. Closing the public port cuts off agents and viewers. A bridged relay's public port appears as an intentional publication in the Docker tab.
+Firewall proposals include the configured public TCP port of a host-network Neo Remote relay, its HTTPS admin port in IP-only mode, and HTTP/HTTPS for its host-network Caddy service when used. These defaults also apply when planning a CLI change or an SSH port move. v previews those openings and a applies them. Space toggles a named entry in Firewall. Closing the public port cuts off agents and viewers. A bridged relay's public port appears as an intentional publication in the Docker tab.
 
 ## Tests
 

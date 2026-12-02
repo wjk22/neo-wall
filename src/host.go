@@ -137,7 +137,7 @@ func checkRuntimeFirewall(f *firewall, sshPorts []uint16, items []nftItem) error
 	if f == nil {
 		return nil
 	}
-	if err := f.validate(); err != nil {
+	if err := f.validateWithSSH(sshPorts); err != nil {
 		return err
 	}
 	if f.natEnabled() {

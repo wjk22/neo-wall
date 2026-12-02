@@ -156,11 +156,21 @@ func inspectDocker(rules []nftItem) dockerView {
 	return v
 }
 
+func dockerContainers(client *http.Client) ([]dockerContainer, error) {
+	var containers []dockerContainer
+	if err := dockerGet(client, "/containers/json?all=1", &containers); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(containers, func(a, b dockerContainer) int { return strings.Compare(a.name(), b.name()) })
+	return containers, nil
+}
+
 func (v *dockerView) collect(client *http.Client) error {
-	if err := dockerGet(client, "/containers/json?all=1", &v.Containers); err != nil {
+	containers, err := dockerContainers(client)
+	if err != nil {
 		return err
 	}
-	slices.SortFunc(v.Containers, func(a, b dockerContainer) int { return strings.Compare(a.name(), b.name()) })
+	v.Containers = containers
 	for i := range v.Containers {
 		c := &v.Containers[i]
 		if c.host() && c.active() {

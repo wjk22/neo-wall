@@ -70,6 +70,10 @@ func validInterface(name string) bool {
 }
 
 func (f firewall) validate() error {
+	return f.validateWithSSH(nil)
+}
+
+func (f firewall) validateWithSSH(sshPorts []uint16) error {
 	if f.SSHPort == 0 {
 		return errors.New("SSH needs a port from 1 to 65535")
 	}
@@ -97,16 +101,6 @@ func (f firewall) validate() error {
 		}
 		seen[p], kinds[rule.Kind] = true, true
 	}
-	bindings := make(map[dockerBinding]bool)
-	for _, binding := range f.DockerBlocks {
-		if !binding.Host.Addr().IsUnspecified() || !validPort(binding.service()) || bindings[binding] {
-			return fmt.Errorf("invalid or duplicate Docker block %s", binding)
-		}
-		if f.SSH && binding.service() == (port{"tcp", f.SSHPort}) {
-			return fmt.Errorf("Docker block %s conflicts with the configured SSH allowance", binding)
-		}
-		bindings[binding] = true
-	}
 	if len(f.Forwards) > 0 && !f.natEnabled() {
 		return errors.New("enable NAT before adding port forwards")
 	}
@@ -123,7 +117,42 @@ func (f firewall) validate() error {
 			return fmt.Errorf("port forward %s conflicts with the configured SSH allowance", forward.Listen)
 		}
 	}
+	bindings := make(map[dockerBinding]bool)
+	for _, binding := range f.DockerBlocks {
+		p := binding.service()
+		if !binding.Host.Addr().IsUnspecified() || !validPort(p) || bindings[binding] {
+			return fmt.Errorf("invalid or duplicate Docker block %s", binding)
+		}
+		bindings[binding] = true
+		if conflict := f.dockerBlockConflict(binding, sshPorts); conflict != "" {
+			return fmt.Errorf("Docker block %s conflicts with %s. Remove the block in the Docker tab", binding, conflict)
+		}
+	}
 	return nil
+}
+
+func (f firewall) dockerBlockConflict(binding dockerBinding, sshPorts []uint16) string {
+	p := binding.service()
+	switch {
+	case p.Protocol == "tcp" && slices.Contains(sshPorts, p.Number):
+		return "an SSH listener, trial port or active SSH transport"
+	case f.SSH && p == (port{"tcp", f.SSHPort}):
+		return "the configured SSH allowance"
+	case slices.Contains(f.Ports, p):
+		return "open port " + p.String()
+	case binding.Host.Addr().Is4() && f.forwardTarget(p).IsValid():
+		return "port forward " + p.String()
+	}
+	for _, relay := range f.Relay {
+		if relay.service() == p {
+			return relay.name() + " (" + p.String() + ")"
+		}
+	}
+	return ""
+}
+
+func (f *firewall) needsSSHPorts() bool {
+	return f != nil && (len(f.Forwards) != 0 || len(f.DockerBlocks) != 0)
 }
 
 func (f firewall) natEnabled() bool {
@@ -157,6 +186,12 @@ func (f firewall) touchesSSH(previous firewall, sshPorts []uint16) bool {
 		if slices.Contains(f.Ports, p) != slices.Contains(previous.Ports, p) ||
 			f.forwardTarget(p) != previous.forwardTarget(p) {
 			return true
+		}
+		for _, addr := range []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
+			b := dockerBinding{netip.AddrPortFrom(addr, p.Number), p.Protocol}
+			if slices.Contains(f.DockerBlocks, b) != slices.Contains(previous.DockerBlocks, b) {
+				return true
+			}
 		}
 	}
 	return false
@@ -196,7 +231,7 @@ func (f firewall) render(peer *sshSession, additionalSSHPorts ...uint16) string 
 	}
 	for _, r := range f.Relay {
 		if !r.Enabled {
-			fmt.Fprintf(&b, "\t\ttcp dport %d jump drop_port comment \"nwall close %s\"\n", r.Number, r.service())
+			fmt.Fprintf(&b, "\t\tct direction original tcp dport %d jump drop_port comment \"nwall close %s\"\n", r.Number, r.service())
 		}
 	}
 	b.WriteString("\t\tct direction original ct state established,related jump accept_port\n")

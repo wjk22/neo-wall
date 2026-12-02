@@ -32,6 +32,7 @@ type plan struct {
 	Restore               *historyEntry
 	Summary               string
 	Changes               []string
+	RelayWarning          string
 	SSH                   *sshChange
 	Fail2ban              *fail2banChange
 	KeepFirewall          bool
@@ -128,7 +129,7 @@ func newServicePlan(summary string) (plan, error) {
 	return p, nil
 }
 
-func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, login loginSession) (plan, error) {
+func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, login loginSession, relay relayView) (plan, error) {
 	p := plan{Firewall: f, IPv6: disable, Restore: restore, Summary: summary}
 	before, err := currentFiles()
 	if err != nil {
@@ -155,6 +156,7 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, 
 		p.Changes = append(p.Changes, "Remove the global flush from the active boot file")
 	}
 	p.After[configPath], p.Firewall = cfg.file, cfg.next
+	p.RelayWarning = relay.warning(p.Firewall)
 	if disable != nil {
 		p.After[ipv6Path] = savedFile{}
 		if *disable {
@@ -449,7 +451,7 @@ func startApply(p plan, login loginSession) (*pending, error) {
 			return err
 		}
 		var sshPorts []uint16
-		if !p.KeepFirewall && (login.remote || p.Firewall != nil && len(p.Firewall.Forwards) > 0) {
+		if !p.KeepFirewall && (login.remote || p.Firewall.needsSSHPorts()) {
 			sshPorts, err = protectingSSHPorts(login.ssh)
 			if err != nil {
 				return err

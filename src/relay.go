@@ -46,6 +46,37 @@ type relayView struct {
 	Rules              []relayRule
 }
 
+func inspectRelay() relayView {
+	client, _ := dockerClient()
+	var containers []dockerContainer
+	if client != nil {
+		containers, _ = dockerContainers(client)
+	}
+	return detectRelay(client, containers)
+}
+
+func (v relayView) warning(f *firewall) string {
+	if v.Error != "" && f != nil && f.Deny {
+		return v.Error + " Default deny may make the relay unreachable."
+	}
+	return v.Error
+}
+
+func firewallProposal(saved *firewall, admin *sshSession, relay relayView) firewall {
+	var draft firewall
+	if saved == nil {
+		draft = defaults(detectedSSHPort(admin))
+	} else {
+		draft = *saved
+		draft.Ports = slices.Clone(saved.Ports)
+		draft.Forwards = slices.Clone(saved.Forwards)
+		draft.Relay = slices.Clone(saved.Relay)
+		draft.DockerBlocks = slices.Clone(saved.DockerBlocks)
+	}
+	draft.proposeRelay(relay)
+	return draft
+}
+
 func relayContainer(c dockerContainer) bool {
 	return slices.Contains(c.Names, "/"+relayProject) ||
 		c.Labels["com.docker.compose.project"] == relayProject && c.Labels["com.docker.compose.service"] == "relay"

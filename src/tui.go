@@ -160,18 +160,11 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.reloadSettings {
 			u.ipv6 = nil
 			u.fail2ban = fail2banRequest{}
-			if live := u.live(); live != nil {
-				u.draft = *live
-				u.draft.Ports = slices.Clone(u.draft.Ports)
-				u.draft.Forwards = slices.Clone(u.draft.Forwards)
-				u.draft.Relay = slices.Clone(u.draft.Relay)
-				u.draft.DockerBlocks = slices.Clone(u.draft.DockerBlocks)
-			} else {
-				u.draft = defaults(detectedSSHPort(u.login.ssh))
-			}
+			var relay relayView
 			if u.view.Pending == nil {
-				u.draft.proposeRelay(u.view.Docker.Relay)
+				relay = u.view.Docker.Relay
 			}
+			u.draft = firewallProposal(u.live(), u.login.ssh, relay)
 			if priorPending && u.view.Pending == nil && msg.notice == "" {
 				u.notice = "Apply is no longer pending. Check History for its outcome."
 			}
@@ -380,7 +373,7 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	if lower == "u" && sel >= 0 && u.kind() == "fail2ban-jail" {
 		return u.unbanRow(s.rows[sel])
 	}
-	if key == "space" && sel >= 0 && slices.Contains([]string{"docker-toggle", "relay-toggle"}, s.rows[sel].ID) {
+	if key == "space" && sel >= 0 && slices.Contains([]string{"docker-toggle", "docker-remove", "relay-toggle"}, s.rows[sel].ID) {
 		return u.levelAction(s.rows[sel], true)
 	}
 	if (key == "enter" || key == "right") && sel >= 0 {
@@ -620,9 +613,9 @@ func (u *ui) levelAction(r row, enter bool) tea.Cmd {
 	case "docker-port":
 		u.push(level{kind: r.ID, key: r.Key, index: r.Index, sel: -1})
 		return nil
-	case "docker-toggle":
+	case "docker-toggle", "docker-remove":
 		if enter && u.view.Pending == nil {
-			u.toggleDockerBlock(r.Key)
+			u.changeDockerBlock(r.Key, r.ID == "docker-remove")
 		}
 		return nil
 	case "relay-port":
@@ -904,7 +897,7 @@ func (u *ui) prepare(restore string) tea.Cmd {
 		return nil
 	}
 	u.busy = true
-	draft, disabled, fail2ban := u.draft, u.ipv6, u.fail2ban
+	draft, disabled, fail2ban, relay := u.draft, u.ipv6, u.fail2ban, u.view.Docker.Relay
 	hasFail2banChanges := fail2ban.Setup || len(fail2ban.Jails) > 0
 	onlyFail2ban := hasFail2banChanges && disabled == nil && len(firewallChanges(u.live(), &draft)) == 0
 	return func() tea.Msg {
@@ -913,7 +906,7 @@ func (u *ui) prepare(restore string) tea.Cmd {
 			if err != nil {
 				return planMsg{err: err}
 			}
-			p, err := newPlan(nil, nil, &entry, "Restore "+restore, u.login)
+			p, err := newPlan(nil, nil, &entry, "Restore "+restore, u.login, relay)
 			return planMsg{p, err}
 		}
 		var p plan
@@ -925,7 +918,7 @@ func (u *ui) prepare(restore string) tea.Cmd {
 			if hasFail2banChanges {
 				summary = "Update fail2ban, firewall and network settings"
 			}
-			p, err = newPlan(&draft, disabled, nil, summary, u.login)
+			p, err = newPlan(&draft, disabled, nil, summary, u.login, relay)
 		}
 		if err == nil {
 			err = p.setFail2ban(fail2ban, u.login)
@@ -1503,6 +1496,9 @@ func (u *ui) levelScreen(l level) screen {
 			keys: "← → Cursor · Enter Save · Esc Back"}
 	case "preview":
 		var rows []row
+		if u.preview.RelayWarning != "" {
+			rows = append(rows, row{Text: u.preview.RelayWarning, Palette: "warn", Info: true})
+		}
 		for _, change := range u.preview.Changes {
 			rows = append(rows, row{Text: change, Info: true})
 		}

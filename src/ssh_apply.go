@@ -216,15 +216,13 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 		change.NewCredential, change.credential = settings.Duo, creds
 	}
 	if request.Port != 0 {
-		f, err := readFirewall(login.ssh)
+		saved, err := readSavedFirewall()
 		if err != nil {
 			return p, err
 		}
-		f.SSH, f.SSHPort = true, request.Port
-		f.Ports = slices.DeleteFunc(f.Ports, func(p port) bool {
-			return p.Protocol == "tcp" && (p.Number == request.Port || slices.Contains(before.Ports, p.Number))
-		})
-		p, err = newPlan(&f, nil, nil, summary, login)
+		relay := inspectRelay()
+		f := sshMoveFirewall(saved, login.ssh, relay, request.Port, before.Ports)
+		p, err = newPlan(&f, nil, nil, summary, login, relay)
 		if err != nil {
 			return p, err
 		}
@@ -242,6 +240,15 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 		p.Changes = append([]string{"Install Duo Unix from Cisco's signed Debian repository"}, p.Changes...)
 	}
 	return p, nil
+}
+
+func sshMoveFirewall(saved *firewall, admin *sshSession, relay relayView, next uint16, listening []uint16) firewall {
+	f := firewallProposal(saved, admin, relay)
+	f.SSH, f.SSHPort = true, next
+	f.Ports = slices.DeleteFunc(f.Ports, func(p port) bool {
+		return p.Protocol == "tcp" && (p.Number == next || slices.Contains(listening, p.Number))
+	})
+	return f
 }
 
 func availableSSHPort(number uint16, listening []uint16) error {
