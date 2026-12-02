@@ -5,7 +5,7 @@ HASH := $(shell git rev-parse --short HEAD)
 
 .PHONY: build test
 build:
-	CGO_ENABLED=0 go build -trimpath -ldflags '-X main.buildVersion=$(VERSION).$(REVISION) -X main.buildHash=$(HASH)' -o nwall .
+	CGO_ENABLED=0 go build -trimpath -ldflags '-X main.buildVersion=$(VERSION).$(REVISION) -X main.buildHash=$(HASH)' -o nwall ./src
 
 test:
 	go test ./...

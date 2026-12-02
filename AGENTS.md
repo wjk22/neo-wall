@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## Layout
+
+- The Go source is in `src/`; `go.mod`, `Makefile`, `VERSION` and the docs stay at the root. Build with `make build`, test with `go test ./...` from the root.
+
 ## Git
 
 - Work on `main`. No feature branches.

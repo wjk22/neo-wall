@@ -38,7 +38,7 @@ nwall installs the Duo Unix package from Cisco's signed Debian repository when n
 
 ```sh
 go test ./...
-NWALL_TEST_NETNS=1 go test -run 'Test(NamespaceRules|InlineRollbackStopsTimer|RootSSHChangesRequireKeyOrSudo)' -v
+NWALL_TEST_NETNS=1 go test -run 'Test(NamespaceRules|InlineRollbackStopsTimer|RootSSHChangesRequireKeyOrSudo)' -v ./src
 ```
 
 The namespace checks exercise nftables, rollback and SSH planning in isolated environments. Run live apply, rollback and reboot checks on a disposable Debian 13 VM.
