@@ -124,7 +124,8 @@ func (u *ui) statusRows() []row {
 		}
 	}
 
-	add("Neighbours", "fail2ban", "coming", "dim", tabFail2ban)
+	fail2ban, fail2banPalette := v.Fail2ban.status()
+	add("Neighbours", "fail2ban", fail2ban, fail2banPalette, tabFail2ban)
 	docker, palette := "not found", "dim"
 	if v.Ports.Docker != "" {
 		published := 0

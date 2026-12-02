@@ -229,20 +229,15 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 			return p, err
 		}
 	} else {
-		p.Before, err = currentFiles()
+		p, err = newServicePlan(summary)
 		if err != nil {
 			return p, err
 		}
-		p.BootBefore, err = bootEnabled()
-		if err != nil {
-			return p, err
-		}
-		p.After, p.BootAfter = maps.Clone(p.Before), p.BootBefore
-		p.KeepFirewall = true
-		p.Summary = summary
-		p.Changes = []string{"The system rolls back after 60 seconds without confirmation"}
 	}
 	p.attachSSH(change, login)
+	if err := p.setFail2ban(request.Fail2ban, login); err != nil {
+		return p, err
+	}
 	if request.Duo != nil && !installedDuo() {
 		p.Changes = append([]string{"Install Duo Unix from Cisco's signed Debian repository"}, p.Changes...)
 	}

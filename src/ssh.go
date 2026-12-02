@@ -54,6 +54,7 @@ type sshChange struct {
 }
 
 type sshRequest struct {
+	Fail2ban          fail2banRequest
 	Port              uint16
 	RootKeys, AllKeys *bool
 	Duo               *duoCredentials

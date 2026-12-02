@@ -74,6 +74,8 @@ type ui struct {
 	view          snapshot
 	draft         firewall
 	ipv6          *bool
+	fail2ban      fail2banRequest
+	banDetail     banDetailMsg
 	tab           int
 	tabFocus      bool
 	selections    [8]int
@@ -117,6 +119,7 @@ func getView(reload bool, notice string) tea.Cmd {
 		v, err := inspect()
 		if err == nil {
 			v.SSH = inspectSSH()
+			v.Fail2ban = inspectFail2ban()
 		}
 		return viewMsg{v, err, reload, notice}
 	}
@@ -156,6 +159,7 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.reloadSettings {
 			u.ipv6 = nil
+			u.fail2ban = fail2banRequest{}
 			if live := u.live(); live != nil {
 				u.draft = *live
 				u.draft.Ports = slices.Clone(u.draft.Ports)
@@ -183,6 +187,13 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		u.sshDetail[msg.key] = msg.rows
 	case historyDetailMsg:
 		u.history[msg.id] = msg.detail
+	case banDetailMsg:
+		if u.kind() == "fail2ban-ban" && u.top().key == msg.address {
+			jail, ban := u.selectedBan(msg.address)
+			if ban != nil && jail == msg.jail && ban.Start == msg.start {
+				u.banDetail = msg
+			}
+		}
 	case tickMsg:
 		if p := u.view.Pending; p != nil && remaining(p) == 0 && !u.busy {
 			u.busy = true
@@ -201,6 +212,9 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 
 // reloadDetail reads the open SSH or History detail again after a refresh.
 func (u *ui) reloadDetail() tea.Cmd {
+	if l := u.top(); l != nil && l.kind == "fail2ban-ban" {
+		return u.loadBanDetail(l.key)
+	}
 	for _, l := range u.levels {
 		switch l.kind {
 		case "ssh":
@@ -328,7 +342,9 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	switch key {
 	case "up":
-		if sel < 0 {
+		if u.fail2banDetail() {
+			u.setSel(max(0, sel-1))
+		} else if sel < 0 {
 			u.setScroll(s.scroll - 1)
 		} else if next := move(s.rows, sel, -1); next != sel {
 			u.setSel(next)
@@ -337,7 +353,9 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	case "down":
-		if sel < 0 {
+		if u.fail2banDetail() {
+			u.setSel(min(len(s.rows)-1, sel+1))
+		} else if sel < 0 {
 			u.setScroll(s.scroll + 1)
 		} else {
 			u.setSel(move(s.rows, sel, 1))
@@ -350,6 +368,12 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	if u.kind() == "preview" && lower == "d" {
 		u.push(level{kind: "diff"})
 		return nil
+	}
+	if lower == "u" && u.kind() == "fail2ban-ban" {
+		return u.unbanRow(row{ID: "fail2ban-unban", Key: u.top().key})
+	}
+	if lower == "u" && sel >= 0 && u.kind() == "fail2ban-jail" {
+		return u.unbanRow(s.rows[sel])
 	}
 	if (key == "enter" || key == "right") && sel >= 0 {
 		return u.levelAction(s.rows[sel], key == "enter")
@@ -374,7 +398,7 @@ func (u *ui) openChanges() tea.Cmd {
 // and the read-only detail views.
 func (u *ui) browsing() bool {
 	switch u.kind() {
-	case "", "port", "nic", "ssh", "history", "history-diff":
+	case "", "port", "nic", "ssh", "history", "history-diff", "fail2ban-jail", "fail2ban-ban":
 		return true
 	}
 	return false
@@ -482,6 +506,20 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 			return loadSSHDetail(r.Key, u.view.SSH.Socket)
 		}
 		return nil
+	case "fail2ban-jail":
+		if opens {
+			u.push(level{kind: "fail2ban-jail", key: r.Key, sel: -1})
+		} else if u.view.Pending == nil {
+			u.toggleJail(r.Key)
+		}
+		return nil
+	case "fail2ban-setup":
+		if opens {
+			u.push(level{kind: "fail2ban-setup", sel: -1})
+		} else if u.view.Pending == nil {
+			u.fail2ban.Setup = !u.fail2ban.Setup
+		}
+		return nil
 	case "history":
 		if opens {
 			u.push(level{kind: "history", key: r.Key, sel: -1})
@@ -559,6 +597,26 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 // level but never changes anything; only Enter acts.
 func (u *ui) levelAction(r row, enter bool) tea.Cmd {
 	switch r.ID {
+	case "fail2ban-ban":
+		u.push(level{kind: "fail2ban-ban", key: r.Key, sel: -1})
+		return u.loadBanDetail(r.Key)
+	case "fail2ban-unban":
+		if enter {
+			return u.unbanRow(r)
+		}
+		return nil
+	case "fail2ban-toggle":
+		if enter && u.view.Pending == nil {
+			u.toggleJail(u.top().key)
+		}
+		return nil
+	case "fail2ban-stage":
+		if enter && u.view.Pending == nil {
+			u.fail2ban.Setup = !u.fail2ban.Setup
+		}
+		return nil
+	case "fail2ban-preview":
+		return u.prepare("")
 	case "show-diff":
 		u.push(level{kind: "diff"})
 		return nil
@@ -810,7 +868,9 @@ func (u *ui) prepare(restore string) tea.Cmd {
 		return nil
 	}
 	u.busy = true
-	draft, disabled := u.draft, u.ipv6
+	draft, disabled, fail2ban := u.draft, u.ipv6, u.fail2ban
+	hasFail2banChanges := fail2ban.Setup || len(fail2ban.Jails) > 0
+	onlyFail2ban := hasFail2banChanges && disabled == nil && len(firewallChanges(u.live(), &draft)) == 0
 	return func() tea.Msg {
 		if restore != "" {
 			entry, err := readHistory(restore)
@@ -820,7 +880,20 @@ func (u *ui) prepare(restore string) tea.Cmd {
 			p, err := newPlan(nil, nil, &entry, "Restore "+restore, u.login)
 			return planMsg{p, err}
 		}
-		p, err := newPlan(&draft, disabled, nil, "Update firewall and network settings", u.login)
+		var p plan
+		var err error
+		if onlyFail2ban {
+			p, err = newServicePlan("Update fail2ban")
+		} else {
+			summary := "Update firewall and network settings"
+			if hasFail2banChanges {
+				summary = "Update fail2ban, firewall and network settings"
+			}
+			p, err = newPlan(&draft, disabled, nil, summary, u.login)
+		}
+		if err == nil {
+			err = p.setFail2ban(fail2ban, u.login)
+		}
 		return planMsg{p, err}
 	}
 }
@@ -835,6 +908,8 @@ func (u *ui) screen() screen {
 		s.rows = u.wrapRows(s.rows)
 		if s.sel == -2 {
 			s.sel = -1
+		} else if u.fail2banDetail() {
+			s.sel = min(len(s.rows)-1, max(0, l.sel))
 		} else {
 			s.sel = clampSel(s.rows, u.top().sel)
 		}
@@ -926,6 +1001,8 @@ func (u *ui) listScreen() screen {
 		s.header = []cell{{text: "SETTING", width: 13}, {text: "VALUE", width: 26}, {text: "NOTE"}}
 		s.rows = append(u.sshRows(), u.pendingRows()...)
 		s.keys = "↑ ↓ Move · Enter Details · " + keysBrowse
+	case tabFail2ban:
+		s = u.fail2banList()
 	case tabHistory:
 		s.header = []cell{{text: "TIME", width: 19}, {text: "STATUS", width: 11}, {text: "USER", width: 10}, {text: "SUMMARY"}}
 		s.rows = append(u.historyRows(), u.pendingRows()...)
@@ -1203,6 +1280,12 @@ func (u *ui) levelScreen(l level) screen {
 	}
 	label := func(text string) cell { return cell{text: text, width: 12, palette: "dim"} }
 	switch l.kind {
+	case "fail2ban-setup":
+		return u.fail2banSetupScreen(keysActions)
+	case "fail2ban-jail":
+		return u.fail2banJailScreen(l.key, keysActions)
+	case "fail2ban-ban":
+		return u.fail2banBanScreen(l.key, keysActions)
 	case "port":
 		g, ok := u.portGroup(l.key)
 		if !ok {
@@ -1397,6 +1480,7 @@ func (u *ui) levelScreen(l level) screen {
 		"Shift ← → or Tab and Shift+Tab switch tabs from anywhere.",
 		"Enter changes or toggles the line. → only opens; Esc never changes anything.",
 		"Shortcuts: Space toggles a switch or removes an open port or forward.",
+		"fail2ban: Space toggles a jail. u unbans the selected address immediately.",
 		"v opens the change preview from any tab and level; a applies it from there.",
 		"o open port · l lock · c confirm · r refresh · ? keys · q quit",
 	} {
@@ -1526,12 +1610,16 @@ func (u *ui) trying() bool {
 // the draft: the firewall changes and the IPv6 switch. The preview's fixed
 // notes, such as the 60-second rollback, are not changes and do not count.
 func (u *ui) draftChanges() int {
-	if !u.loaded || u.trying() {
+	if !u.loaded || u.view.Pending != nil {
 		return 0
 	}
 	draft := u.draft
 	n := len(firewallChanges(u.live(), &draft))
 	if u.ipv6 != nil {
+		n++
+	}
+	n += len(u.fail2ban.Jails)
+	if u.fail2ban.Setup {
 		n++
 	}
 	return n
@@ -1554,10 +1642,12 @@ func (u *ui) path() string {
 	for _, l := range u.levels {
 		name := ""
 		switch l.kind {
-		case "port", "nic":
+		case "port", "nic", "fail2ban-jail", "fail2ban-ban":
 			name = l.key
 		case "ssh":
 			name = sshSettingNames[l.key]
+		case "fail2ban-setup":
+			name = "Setup"
 		case "open-port":
 			name = "open port"
 			if l.index < len(u.draft.Ports) {
@@ -1682,7 +1772,7 @@ func (u *ui) View() tea.View {
 	scrollFrom = max(0, min(scrollFrom, len(s.rows)-room))
 	output := header
 	for i := scrollFrom; i < min(len(s.rows), scrollFrom+room); i++ {
-		output = append(output, u.renderRow(s.rows[i], i == s.sel))
+		output = append(output, u.renderRow(s.rows[i], i == s.sel && !s.rows[i].Info))
 	}
 	for len(output) < u.height-len(detail)-len(footer)-1 {
 		output = append(output, "")

@@ -32,6 +32,7 @@ type plan struct {
 	Summary               string
 	Changes               []string
 	SSH                   *sshChange
+	Fail2ban              *fail2banChange
 	KeepFirewall          bool
 }
 
@@ -51,6 +52,9 @@ type pending struct {
 	Session               *sshSession
 	SSH                   *sshChange
 	SSHWriting            bool
+	Fail2ban              *fail2banChange
+	Fail2banWriting       bool
+	Fail2banLoading       bool
 	KeepFirewall          bool
 	FinalRules            []byte
 }
@@ -82,7 +86,7 @@ func currentPending() (*pending, error) {
 }
 
 func (p *pending) path() string {
-	if p.SSH != nil {
+	if p.SSH != nil || p.Fail2ban != nil {
 		return sshPendingPath
 	}
 	return pendingPath
@@ -107,6 +111,20 @@ func bootClock() (int64, error) {
 		return 0, err
 	}
 	return ts.Nano(), nil
+}
+
+func newServicePlan(summary string) (plan, error) {
+	p := plan{Summary: summary, KeepFirewall: true}
+	var err error
+	if p.Before, err = currentFiles(); err != nil {
+		return p, err
+	}
+	if p.BootBefore, err = bootEnabled(); err != nil {
+		return p, err
+	}
+	p.After, p.BootAfter = maps.Clone(p.Before), p.BootBefore
+	p.Changes = []string{"The system rolls back after 60 seconds without confirmation"}
+	return p, nil
 }
 
 func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, login loginSession) (plan, error) {
@@ -202,6 +220,9 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, 
 			return p, err
 		}
 		p.attachSSH(change, login)
+		if err := p.setFail2ban(fail2banRequest{}, login); err != nil {
+			return p, err
+		}
 	}
 	return p, nil
 }
@@ -356,6 +377,15 @@ func startApply(p plan, login loginSession) (*pending, error) {
 		if !reflect.DeepEqual(now, p.Before) {
 			return errors.New("configuration changed since the preview. Refresh and try again")
 		}
+		if p.Fail2ban != nil {
+			service, err := readFail2banService()
+			if err != nil {
+				return err
+			}
+			if service != p.Fail2ban.Before {
+				return errors.New("fail2ban service state changed since the preview. Refresh and try again")
+			}
+		}
 		if p.SSH != nil {
 			currentSSH, err := readSSHSnapshot()
 			if err != nil {
@@ -489,13 +519,28 @@ func startApply(p plan, login loginSession) (*pending, error) {
 		}
 		state := &pending{ID: stamp.Format(versionTime),
 			RequiresSSH: requiresSSH, Before: now, After: p.After, OldRules: live, OldTuning: oldTuning, Session: login.ssh,
-			BootBefore: p.BootBefore, BootAfter: p.BootAfter, SSH: p.SSH, KeepFirewall: p.KeepFirewall}
+			BootBefore: p.BootBefore, BootAfter: p.BootAfter, SSH: p.SSH, KeepFirewall: p.KeepFirewall,
+			Fail2ban: p.Fail2ban}
 		if portMove {
 			state.FinalRules = []byte(finalRules)
 		}
+		var fail2banHistory *fail2banService
+		if change := p.Fail2ban; change != nil {
+			if err := keepOriginalFail2ban(change.Before, now[fail2banPath]); err != nil {
+				return err
+			}
+			if change.After.Installed && !change.Before.Installed {
+				if err := installFail2ban(); err != nil {
+					return err
+				}
+			}
+			fail2banHistory = &change.After
+		} else if service, err := readFail2banService(); err == nil {
+			fail2banHistory = &service
+		}
 		if err := writeHistory(historyEntry{ID: state.ID, Time: stamp, User: realUser(),
 			Summary: p.Summary, Status: "pending", Files: p.After, BootEnabled: &p.BootAfter, Tuning: target,
-			SSH: sshHistory}); err != nil {
+			SSH: sshHistory, Fail2ban: fail2banHistory}); err != nil {
 			return err
 		}
 		if err := armRollback(state); err != nil {
@@ -518,6 +563,11 @@ func startApply(p plan, login loginSession) (*pending, error) {
 				return errors.Join(err, rollbackLocked(state))
 			}
 			if err := applySSHFiles(p.SSH.Trial, portMove); err != nil {
+				return errors.Join(err, rollbackLocked(state))
+			}
+		}
+		if change := p.Fail2ban; change != nil {
+			if err := state.applyFail2banTrial(); err != nil {
 				return errors.Join(err, rollbackLocked(state))
 			}
 		}
@@ -583,7 +633,7 @@ func armRollback(p *pending) error {
 		return err
 	}
 	p.Deadline = clock + int64(applyWindow)
-	if p.SSH != nil {
+	if p.SSH != nil || p.Fail2ban != nil {
 		if err := armSSHBootRecovery(p); err != nil {
 			return err
 		}
@@ -611,10 +661,12 @@ func removePending(p *pending) error {
 	if err := syncDir(filepath.Dir(p.path())); err != nil {
 		return err
 	}
-	if p.SSH != nil {
+	if p.SSH != nil || p.Fail2ban != nil {
 		if err := clearSSHBootRecovery(); err != nil {
 			return err
 		}
+	}
+	if p.SSH != nil {
 		if p.SSH.DuoEnabled {
 			dir, err := duoProofDir(p)
 			if err != nil {
@@ -650,13 +702,13 @@ func confirmApply(admin *sshSession) (string, error) {
 		if p.ReadyTicks == 0 || p.Committed || clock >= p.Deadline {
 			return errors.New("this apply is no longer awaiting confirmation")
 		}
-		if p.SSH != nil {
+		if p.SSH != nil || p.Fail2ban != nil {
 			id, err := bootID()
 			if err != nil {
 				return err
 			}
 			if id != p.BootID {
-				return errors.New("this SSH apply was interrupted by a reboot")
+				return errors.New("this apply was interrupted by a reboot")
 			}
 		}
 		if !canConfirm(p, admin) || !p.provenDuo(admin) {
@@ -666,7 +718,28 @@ func confirmApply(admin *sshSession) (string, error) {
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(current, p.Before) {
+		before := p.Before
+		if p.Fail2ban != nil {
+			service, err := readFail2banService()
+			if err != nil {
+				return err
+			}
+			target := p.Fail2ban.After
+			// A restore to the pre-install state keeps the package.
+			if !target.Installed && service.Installed {
+				target = fail2banService{Installed: true, Enablement: "disabled"}
+			}
+			if service != target {
+				return errors.New("fail2ban service state changed while this apply was pending")
+			}
+			before = maps.Clone(before)
+			before[fail2banPath] = p.Fail2ban.Trial
+		}
+		// Older rollback records predate the fail2ban file.
+		if _, known := before[fail2banPath]; !known {
+			delete(current, fail2banPath)
+		}
+		if !reflect.DeepEqual(current, before) {
 			return errors.New("configuration changed while this apply was pending")
 		}
 		if p.SSH != nil {
@@ -707,6 +780,11 @@ func confirmApply(admin *sshSession) (string, error) {
 		} else if p.Session != nil && !p.KeepFirewall {
 			// Remove only the temporary rescue rule, preserving counters.
 			if err := removeRescueRule(); err != nil {
+				return fail(err)
+			}
+		}
+		if change := p.Fail2ban; change != nil && !reflect.DeepEqual(change.Trial, p.After[fail2banPath]) {
+			if err := p.applyFail2banFinal(); err != nil {
 				return fail(err)
 			}
 		}
@@ -785,6 +863,9 @@ func rollbackLocked(p *pending) error {
 	}
 	if p.BootChanged {
 		err = errors.Join(err, setBootEnabled(p.BootBefore))
+	}
+	if p.Fail2banWriting {
+		err = errors.Join(err, p.rollbackFail2ban(false))
 	}
 	if err != nil {
 		return err // Leave the rollback service enough state to retry.

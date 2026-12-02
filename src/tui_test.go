@@ -356,7 +356,7 @@ func TestStatusLinesOpenTheirTabs(t *testing.T) {
 	text := ansi.Strip(u.View().Content)
 	for _, want := range []string{"System", "Network", "Protection", "Access", "Neighbours",
 		"203.0.113.7 · eth0 · via 203.0.113.1", "no VPN", "active · default deny on",
-		"15 SSH connections at last refresh", "coming"} {
+		"15 SSH connections at last refresh", "fail2ban", "unknown"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("Status lacks %q", want)
 		}

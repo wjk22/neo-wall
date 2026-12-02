@@ -79,6 +79,7 @@ func (u *ui) prepareSSH(request sshRequest) tea.Cmd {
 		return nil
 	}
 	u.busy = true
+	request.Fail2ban = u.fail2ban
 	return func() tea.Msg {
 		p, err := newSSHPlan(request, u.login)
 		if request.Duo != nil {
@@ -89,16 +90,19 @@ func (u *ui) prepareSSH(request sshRequest) tea.Cmd {
 }
 
 func (p plan) diff() string {
-	if p.SSH == nil {
+	if p.SSH == nil && p.Fail2ban == nil {
 		return configDiff(p.Before[configPath].Data, p.After[configPath].Data)
 	}
 	var b strings.Builder
 	b.WriteString(udiff.Unified("current "+configPath, "proposed "+configPath,
 		string(p.Before[configPath].Data), string(p.After[configPath].Data)))
-	for _, path := range []string{sshdDropinPath, sshSocketPath, sshdPAMPath, sshdRootPAMPath} {
-		b.WriteString(udiff.Unified("current "+path, "proposed "+path,
-			string(p.SSH.Before.Files[path].Data), string(p.SSH.After.Files[path].Data)))
+	if p.SSH != nil {
+		for _, path := range []string{sshdDropinPath, sshSocketPath, sshdPAMPath, sshdRootPAMPath} {
+			b.WriteString(udiff.Unified("current "+path, "proposed "+path,
+				string(p.SSH.Before.Files[path].Data), string(p.SSH.After.Files[path].Data)))
+		}
 	}
+	b.WriteString(fail2banDiff(p.Before, p.After))
 	if b.Len() == 0 {
 		return "Configuration is unchanged.\n"
 	}
@@ -427,6 +431,18 @@ func loadHistoryDetail(id string, entries []historyEntry) tea.Cmd {
 		if next.SSH == nil {
 			next.SSH = original
 		}
+		if err == nil && (prev.Fail2ban == nil || next.Fail2ban == nil) {
+			var original *fail2banOriginal
+			original, err = originalFail2ban()
+			if original != nil {
+				for _, entry := range []*historyEntry{&prev, &next} {
+					if entry.Fail2ban == nil {
+						entry.Fail2ban = &original.Service
+						entry.Files[fail2banPath] = original.File
+					}
+				}
+			}
+		}
 		if err != nil {
 			d.err = displayError(err)
 			return historyDetailMsg{id, d}
@@ -461,6 +477,19 @@ func historyChanges(prev, next historyEntry) []string {
 		lines = append(lines, "IPv4 forwarding in the kernel: "+onOff(b == "1"))
 	}
 	lines = append(lines, sshHistoryChanges(prev.SSH, next.SSH)...)
+	if fail2banDiff(prev.Files, next.Files) != "" {
+		lines = append(lines, "Fail2ban jail configuration changed")
+	}
+	if prev.Fail2ban != nil && next.Fail2ban != nil && *prev.Fail2ban != *next.Fail2ban {
+		line := "Fail2ban at boot: " + next.Fail2ban.Enablement + " · running " + onOff(next.Fail2ban.Running)
+		switch {
+		case !next.Fail2ban.Installed:
+			line = fail2banPreinstallNote
+		case !prev.Fail2ban.Installed:
+			line = "Installed fail2ban · " + line
+		}
+		lines = append(lines, line)
+	}
 	if len(lines) == 0 {
 		lines = append(lines, "No configuration change")
 	}
@@ -517,5 +546,11 @@ func historyDiff(prev, next historyEntry) string {
 				string(prev.SSH.Files[path].Data), string(next.SSH.Files[path].Data)))
 		}
 	}
+	b.WriteString(fail2banDiff(prev.Files, next.Files))
 	return b.String()
+}
+
+func fail2banDiff(before, after files) string {
+	return udiff.Unified("before "+fail2banPath, "after "+fail2banPath,
+		string(before[fail2banPath].Data), string(after[fail2banPath].Data))
 }

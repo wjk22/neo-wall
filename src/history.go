@@ -12,12 +12,13 @@ import (
 )
 
 var managedPaths = []string{configPath, ipv6Path, forwardPath}
+var historyPaths = append(slices.Clone(managedPaths), fail2banPath)
 
 type files map[string]savedFile
 
 func currentFiles() (files, error) {
-	out := make(files, len(managedPaths))
-	for _, path := range managedPaths {
+	out := make(files, len(historyPaths))
+	for _, path := range historyPaths {
 		file, err := readFile(path)
 		if err != nil {
 			return nil, err
@@ -46,8 +47,9 @@ type historyEntry struct {
 	Time                      time.Time
 	BootEnabled               *bool
 	Tuning                    tuning
-	Files                     files        `json:"-"`
-	SSH                       *sshSnapshot `json:",omitempty"`
+	Files                     files            `json:"-"`
+	SSH                       *sshSnapshot     `json:",omitempty"`
+	Fail2ban                  *fail2banService `json:",omitempty"`
 }
 
 func saveJSON(path string, value any) error {
@@ -78,7 +80,7 @@ func writeHistory(entry historyEntry) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	for _, path := range managedPaths {
+	for _, path := range historyPaths {
 		f := entry.Files[path]
 		if f.Present {
 			if err := f.write(filepath.Join(tmp, filepath.Base(path))); err != nil {
@@ -112,6 +114,9 @@ func keepOriginal(before files, kernel tuning) (historyEntry, error) {
 	}
 	entry = historyEntry{ID: "original", User: realUser(), Summary: "Untouched original",
 		Status: "original", Time: time.Now().UTC(), BootEnabled: &enabled, Tuning: kernel, Files: before}
+	if service, err := readFail2banService(); err == nil {
+		entry.Fail2ban = &service
+	}
 	return entry, writeHistory(entry)
 }
 
@@ -136,8 +141,8 @@ func readHistory(id string) (historyEntry, error) {
 	if err := loadJSON(filepath.Join(dir, "record.json"), &entry); err != nil {
 		return entry, err
 	}
-	entry.Files = make(files, len(managedPaths))
-	for _, path := range managedPaths {
+	entry.Files = make(files, len(historyPaths))
+	for _, path := range historyPaths {
 		f, err := readFile(filepath.Join(dir, filepath.Base(path)))
 		if err != nil {
 			return entry, err

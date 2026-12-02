@@ -16,10 +16,10 @@ const (
 )
 
 var sshBootService = []byte(`[Unit]
-Description=Restore an unconfirmed nwall SSH change
+Description=Restore an unconfirmed nwall service change
 DefaultDependencies=no
 After=local-fs.target
-Before=sysinit.target ssh.service ssh.socket nftables.service
+Before=sysinit.target ssh.service ssh.socket nftables.service fail2ban.service
 
 [Service]
 Type=oneshot
@@ -31,8 +31,8 @@ func bootID() (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// SSH must read its trial files from /etc. Keep the same rollback record
-// across a reboot and restore it before either SSH activation unit starts.
+// SSH and fail2ban read their trial files from /etc. Keep the rollback
+// record across a reboot and restore it before either service starts.
 func armSSHBootRecovery(p *pending) error {
 	id, err := bootID()
 	if err != nil {
@@ -107,8 +107,8 @@ func rollbackSSHAtBoot() error {
 			}
 			return err
 		}
-		if p.SSH == nil || p.BootID == "" {
-			return errors.New("invalid SSH rollback record")
+		if p.SSH == nil && p.Fail2ban == nil || p.BootID == "" {
+			return errors.New("invalid service rollback record")
 		}
 		id, err := bootID()
 		if err != nil || id == p.BootID {
@@ -142,6 +142,11 @@ func rollbackSSHAtBoot() error {
 		}
 		if p.BootChanged {
 			if err := setBootEnabled(p.BootBefore); err != nil {
+				return err
+			}
+		}
+		if p.Fail2banWriting {
+			if err := p.rollbackFail2ban(true); err != nil {
 				return err
 			}
 		}

@@ -19,6 +19,7 @@ type snapshot struct {
 	IPv6, Forwarding     bool
 	Ports                portView
 	SSH                  sshView
+	Fail2ban             fail2banView
 	Networks             []nicView
 	History              []historyEntry
 	Pending              *pending
