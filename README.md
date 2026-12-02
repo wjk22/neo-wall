@@ -30,7 +30,7 @@ The Ports tab shows what the host firewall can establish from its current rules.
 
 The SSH tab shows the listening ports, activation mode, login policy, and conflicting sshd settings with their file paths. Select a row to preview one change. Port moves keep both listeners available during the trial. Confirm from a new non-loopback SSH login on the new port within 60 seconds, even if you started the change from the console. A reboot during an SSH trial restores the previous SSH files before sshd starts.
 
-The root and all-user keys-only switches check for an authorized key first. When Duo is on, any allowed root login requires a key and Duo. Non-root users use password + Duo or key + Duo according to the all-user switch. Turning Duo on requires a fresh login that passed Duo, including when started from the console.
+The root keys-only switch and Duo setup require an authorized root key or a non-root admin running nwall via sudo. Duo disables root SSH when root lacks an authorized key. The all-user keys-only switch checks for an authorized key for the current user. When Duo is on, any allowed root login requires a key and Duo. Non-root users use password + Duo or key + Duo according to the all-user switch. Turning Duo on requires a fresh login that passed Duo, including when started from the console.
 
 nwall installs the Duo Unix package from Cisco's signed Debian repository when needed. Enter the test or deployment integration details in the SSH tab. Credentials are in root-only files under `/etc/nwall/duo`. History stores a reference to those files so it can restore a version with Duo. Turning off Duo restores the prior SSH PAM file byte for byte.
 
@@ -38,7 +38,7 @@ nwall installs the Duo Unix package from Cisco's signed Debian repository when n
 
 ```sh
 go test ./...
-NWALL_TEST_NETNS=1 go test -run 'Test(NamespaceRules|InlineRollbackStopsTimer)' -v
+NWALL_TEST_NETNS=1 go test -run 'Test(NamespaceRules|InlineRollbackStopsTimer|RootSSHChangesRequireKeyOrSudo)' -v
 ```
 
-The namespace check loads the generated rules in a fresh network namespace. Run live apply, rollback and reboot checks on a disposable Debian 13 VM.
+The namespace checks exercise nftables, rollback and SSH planning in isolated environments. Run live apply, rollback and reboot checks on a disposable Debian 13 VM.

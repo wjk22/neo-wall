@@ -364,15 +364,21 @@ func inspectSSH() sshView {
 		v.AllKeys = yes(settings.AllKeys)
 	}
 	v.Root = "password allowed"
+	rootNeedsKey := false
 	switch {
 	case rootPolicy == "no":
 		v.Root = "disabled"
+		rootNeedsKey = v.ManagedDuo && yes(settings.RootKeys)
 	case rootPolicy == "forced-commands-only":
 		v.Root = "forced commands only"
 	case v.Duo && v.RootKeys:
-		v.Root = "key + Duo push"
+		v.Root, rootNeedsKey = "key + Duo push", true
 	case v.RootKeys || strings.HasPrefix(rootMethods, "publickey"):
-		v.Root = "keys only"
+		v.Root, rootNeedsKey = "keys only", true
+	}
+	if rootNeedsKey && requireAuthorizedKey("root") != nil {
+		v.Root = "no SSH login (no key)"
+		v.RootAdmin = sudoUser()
 	}
 	v.Users, v.Login = "password allowed", "key or password"
 	if v.AllKeys {

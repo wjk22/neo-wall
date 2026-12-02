@@ -339,11 +339,18 @@ func uptimeTicks() (uint64, error) {
 	return uint64(secondsSinceBoot*hz + hz/100 + 1), err
 }
 
-func realUser() string {
+func sudoUser() string {
 	if uid := os.Getenv("SUDO_UID"); os.Geteuid() == 0 && uid != "" {
-		if u, err := user.LookupId(uid); err == nil && u.Username == os.Getenv("SUDO_USER") {
+		if u, err := user.LookupId(uid); err == nil && u.Uid != "0" && u.Username == os.Getenv("SUDO_USER") {
 			return u.Username
 		}
+	}
+	return ""
+}
+
+func realUser() string {
+	if name := sudoUser(); name != "" {
+		return name
 	}
 	if u, err := user.LookupId(strconv.Itoa(os.Getuid())); err == nil {
 		return u.Username

@@ -283,6 +283,29 @@ func TestPortDetailShowsEachFamily(t *testing.T) {
 	}
 }
 
+func TestSSHRootRowShowsSudoAdmin(t *testing.T) {
+	u := testUI()
+	u.tab = tabSSH
+	u.view.SSH.Root = "no SSH login (no key)"
+	u.view.SSH.RootAdmin = "operator"
+	u.view.SSH.Conflicts = []string{"/etc/ssh/sshd_config.d/cloud.conf · permitrootlogin yes"}
+	for _, width := range []int{80, 200} {
+		u.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		rootRow := ""
+		for _, line := range strings.Split(ansi.Strip(u.View().Content), "\n") {
+			if strings.Contains(line, "Root login") {
+				rootRow = line
+				break
+			}
+		}
+		if !strings.Contains(rootRow, "no SSH login (no key)") ||
+			!strings.Contains(rootRow, "admin via sudo from operator") ||
+			ansi.StringWidth(rootRow) > width || width == 200 && !strings.Contains(rootRow, "cloud.conf") {
+			t.Fatalf("unexpected root row at %d columns: %q", width, rootRow)
+		}
+	}
+}
+
 func TestCardDetailShowsLabelsRoutesAndNAT(t *testing.T) {
 	u := testUI()
 	u.tab = tabNetwork

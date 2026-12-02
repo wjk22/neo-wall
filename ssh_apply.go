@@ -110,7 +110,7 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 			return p, errors.New("Duo requires a public key for root")
 		}
 		if *request.RootKeys {
-			if err := requireAuthorizedKey("root"); err != nil {
+			if _, err := rootKeyOrSudo(); err != nil {
 				return p, err
 			}
 			summary = "Require a key for root SSH"
@@ -151,18 +151,16 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 			if err != nil {
 				return p, err
 			}
-			switch firstSSHValue(root, "permitrootlogin") {
-			case "forced-commands-only":
+			rootPolicy := firstSSHValue(root, "permitrootlogin")
+			if rootPolicy == "forced-commands-only" {
 				return p, errors.New("Duo setup requires an explicit root login policy for forced-command keys")
-			case "no":
-				settings.DuoRoot = false
-			default:
-				if err := requireAuthorizedKey("root"); err != nil {
-					return p, errors.New("root must have a key in authorized_keys before enabling Duo")
-				}
-				settings.DuoRoot = true
 			}
-			if settings.DuoRoot {
+			hasRootKey, err := rootKeyOrSudo()
+			if err != nil {
+				return p, err
+			}
+			settings.DuoRoot = rootPolicy != "no" && hasRootKey
+			if rootPolicy != "no" {
 				rootKeys := true
 				settings.RootKeys = &rootKeys
 			}

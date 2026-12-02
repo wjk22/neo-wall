@@ -163,14 +163,24 @@ func (u *ui) sshRows() []row {
 	setting := func(key, value, note string) row {
 		palette := ""
 		if files := unique(conflicts[key]); len(files) > 0 {
-			note, palette = "⚠ conflict · "+strings.Join(files, ", "), "warn"
+			conflict := "⚠ conflict · " + strings.Join(files, ", ")
+			if key == "root" && note != "" {
+				note += " · " + conflict
+			} else {
+				note = conflict
+			}
+			palette = "warn"
 		}
 		return row{ID: "ssh-setting", Key: key, Cells: []cell{{text: sshSettingNames[key], width: 13},
 			{text: value, width: 26}, {text: note, palette: palette}}}
 	}
+	rootNote := ""
+	if s.RootAdmin != "" {
+		rootNote = "admin via sudo from " + terminalText(s.RootAdmin)
+	}
 	return []row{
 		setting("port", sshPortsText(s.Ports), activation),
-		setting("root", s.Root, ""),
+		setting("root", s.Root, rootNote),
 		setting("users", s.Users, ""),
 		setting("duo", duo, ""),
 		setting("login", s.Login, ""),

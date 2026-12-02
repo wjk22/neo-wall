@@ -65,6 +65,7 @@ type sshView struct {
 	Socket, RootKeys, AllKeys bool
 	Duo, ManagedDuo           bool
 	Root, Users, Login, Error string
+	RootAdmin                 string
 	Conflicts                 []string
 }
 
@@ -369,4 +370,14 @@ func requireAuthorizedKey(account string) error {
 		}
 	}
 	return fmt.Errorf("%s has no key in authorized_keys", account)
+}
+
+func rootKeyOrSudo() (bool, error) {
+	if requireAuthorizedKey("root") == nil {
+		return true, nil
+	}
+	if sudoUser() != "" {
+		return false, nil
+	}
+	return false, errors.New("root needs a key in authorized_keys or a non-root admin running nwall via sudo")
 }
