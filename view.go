@@ -1,8 +1,8 @@
 package main
 
 import (
-	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 )
@@ -96,12 +96,42 @@ func inspect() (snapshot, error) {
 	return v, err
 }
 
-func (n nicView) String() string {
-	addresses := strings.Join(n.Addresses, ", ")
-	if addresses == "" {
-		addresses = "no addresses"
+var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
+
+// addressScope names where an interface address is reachable from.
+func addressScope(cidr string) string {
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return ""
 	}
-	return fmt.Sprintf("%s · %s · %s", terminalText(n.Name), n.State, addresses)
+	addr := prefix.Addr()
+	switch {
+	case addr.IsLoopback():
+		return "this host"
+	case addr.IsLinkLocalUnicast():
+		return "this link"
+	case addr.IsPrivate(), carrierNAT.Contains(addr):
+		return "local network"
+	case addr.IsGlobalUnicast():
+		return "global"
+	}
+	return "other"
+}
+
+// addressSummary lists global and local network addresses first.
+func addressSummary(addresses []string) string {
+	if len(addresses) == 0 {
+		return "no addresses"
+	}
+	ordered := []string{}
+	for _, scope := range []string{"global", "local network", "this host", "other", "", "this link"} {
+		for _, address := range addresses {
+			if addressScope(address) == scope {
+				ordered = append(ordered, address)
+			}
+		}
+	}
+	return strings.Join(ordered, ", ")
 }
 
 func remaining(p *pending) int64 {

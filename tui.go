@@ -15,30 +15,79 @@ import (
 
 var tabs = []string{"Firewall", "Network", "Ports", "SSH", "fail2ban", "Docker", "History"}
 
+const (
+	tabFirewall = iota
+	tabNetwork
+	tabPorts
+	tabSSH
+	tabFail2ban
+	tabDocker
+	tabHistory
+)
+
+// A cell is one column of a row. Width 0 takes the rest of the line.
+type cell struct {
+	text, palette string
+	width         int
+	right         bool
+}
+
 type row struct {
 	ID, Text string
 	Index    int
+	Key      string
+	Cells    []cell
+	Palette  string
+	Info     bool // shown, but the selection skips it
+	NoWrap   bool // cut with … instead of wrapping, as in a diff
+}
+
+// A level is one step below a tab's list: a detail view, an editor or a
+// preview. Esc and ← remove the top level; the tab's list is below them all.
+type level struct {
+	kind, key   string
+	index       int
+	sel, scroll int
+	focus       int
+}
+
+type screen struct {
+	title  string
+	header []cell
+	rows   []row
+	sel    int
+	scroll int
+	keys   string
+	notes  []string
+}
+
+type historyDetail struct {
+	changes []string
+	diff    string
+	err     string
 }
 
 type ui struct {
-	login          loginSession
-	sshErr         error
-	view           snapshot
-	draft          firewall
-	ipv6           *bool
-	tab, selection int
-	width, height  int
-	scroll         int
-	err, notice    string
-	mode           string
-	field          row
-	buffer         []rune
-	cursor         int
-	choices        []string
-	lan            string
-	preview        plan
-	loaded, busy   bool
-	duoInput       duoCredentials
+	login         loginSession
+	sshErr        error
+	view          snapshot
+	draft         firewall
+	ipv6          *bool
+	tab           int
+	tabFocus      bool
+	selections    [7]int
+	levels        []level
+	width, height int
+	err, notice   string
+	field         row
+	buffer        []rune
+	cursor        int
+	nat           natPair
+	preview       plan
+	loaded, busy  bool
+	duoInput      duoCredentials
+	sshDetail     map[string][]row
+	history       map[string]historyDetail
 }
 
 type viewMsg struct {
@@ -51,10 +100,15 @@ type planMsg struct {
 	plan plan
 	err  error
 }
+type historyDetailMsg struct {
+	id     string
+	detail historyDetail
+}
 type tickMsg time.Time
 
 func newUI(login loginSession, sshErr error) *ui {
-	return &ui{login: login, sshErr: sshErr, width: 100, height: 28}
+	return &ui{login: login, sshErr: sshErr, width: 100, height: 28,
+		sshDetail: map[string][]row{}, history: map[string]historyDetail{}}
 }
 
 func getView(reload bool, notice string) tea.Cmd {
@@ -112,13 +166,22 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				u.notice = "Apply is no longer pending. Check History for its outcome."
 			}
 		}
+		return u, u.reloadDetail()
 	case planMsg:
 		u.busy = false
 		if msg.err != nil {
 			u.err = displayError(msg.err)
 			return u, nil
 		}
-		u.mode, u.scroll, u.preview = "preview", 0, msg.plan
+		for u.kind() == "edit" {
+			u.pop()
+		}
+		u.preview = msg.plan
+		u.push(level{kind: "preview", sel: -1})
+	case sshDetailMsg:
+		u.sshDetail[msg.key] = msg.rows
+	case historyDetailMsg:
+		u.history[msg.id] = msg.detail
 	case tickMsg:
 		if p := u.view.Pending; p != nil && remaining(p) == 0 && !u.busy {
 			u.busy = true
@@ -128,11 +191,67 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		return u, u.key(msg)
 	case tea.PasteMsg:
-		if !u.busy && u.mode == "edit" {
+		if !u.busy && u.kind() == "edit" {
 			u.insertText(msg.Content)
 		}
 	}
 	return u, nil
+}
+
+// reloadDetail reads the open SSH or History detail again after a refresh.
+func (u *ui) reloadDetail() tea.Cmd {
+	for _, l := range u.levels {
+		switch l.kind {
+		case "ssh":
+			return loadSSHDetail(l.key, u.view.SSH.Socket)
+		case "history":
+			return loadHistoryDetail(l.key, u.view.History)
+		}
+	}
+	return nil
+}
+
+func (u *ui) kind() string {
+	if len(u.levels) == 0 {
+		return ""
+	}
+	return u.levels[len(u.levels)-1].kind
+}
+
+func (u *ui) top() *level {
+	if len(u.levels) == 0 {
+		return nil
+	}
+	return &u.levels[len(u.levels)-1]
+}
+
+func (u *ui) push(l level) {
+	u.tabFocus = false
+	u.levels = append(u.levels, l)
+}
+
+// pop goes back exactly one level. It never changes the configuration.
+func (u *ui) pop() {
+	switch u.kind() {
+	case "":
+		u.tabFocus = true
+		return
+	case "edit":
+		u.clearDuoInput()
+	case "preview":
+		if u.preview.SSH != nil {
+			clear(u.preview.SSH.credential)
+		}
+		u.preview = plan{}
+	}
+	u.levels = u.levels[:len(u.levels)-1]
+}
+
+func (u *ui) switchTab(step int) {
+	for len(u.levels) > 0 {
+		u.pop()
+	}
+	u.tab, u.tabFocus = (u.tab+step+len(tabs))%len(tabs), false
 }
 
 func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
@@ -143,177 +262,217 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	if u.busy {
 		return nil
 	}
-	if u.mode != "" {
-		if key == "esc" {
-			if u.mode == "diff" {
-				u.mode = "preview"
-			} else {
-				u.clearDuoInput()
-				if u.preview.SSH != nil {
-					clear(u.preview.SSH.credential)
-				}
-				u.preview = plan{}
-				u.mode = ""
-			}
-			u.scroll = 0
-			return nil
-		}
-		return u.modalKey(key, msg.Text)
+	switch key {
+	case "shift+left", "shift+tab":
+		u.switchTab(-1)
+		return nil
+	case "shift+right", "tab":
+		u.switchTab(1)
+		return nil
+	}
+	if u.kind() == "edit" {
+		return u.editKey(key, msg.Text)
 	}
 	u.err = ""
-	switch strings.ToLower(key) {
-	case "q":
+	lower := strings.ToLower(key)
+	if lower == "q" {
 		return tea.Quit
-	case "r":
-		u.busy = true
-		return getView(true, "Refreshed")
-	case "left", "right":
-		next := 1
-		if key == "left" {
-			next = len(tabs) - 1
+	}
+	if u.browsing() {
+		switch lower {
+		case "r":
+			u.busy = true
+			return getView(true, "Refreshed")
+		case "?":
+			u.push(level{kind: "help"})
+			return nil
+		case "c":
+			if u.view.Pending != nil {
+				u.push(level{kind: "confirm", sel: -1})
+			}
+			return nil
 		}
-		u.tab, u.selection = (u.tab+next)%len(tabs), 0
-	case "?":
-		u.mode, u.scroll = "help", 0
+	}
+	if u.tabFocus {
+		switch key {
+		case "left":
+			u.tab = (u.tab + len(tabs) - 1) % len(tabs)
+		case "right":
+			u.tab = (u.tab + 1) % len(tabs)
+		case "down", "enter":
+			u.tabFocus = false
+		}
+		return nil
+	}
+	s := u.screen()
+	sel := s.sel
+	if u.kind() == "nat" && sel == 0 && (key == "left" || key == "right") {
+		u.top().focus = 0
+		if key == "right" {
+			u.top().focus = 1
+		}
+		return nil
+	}
+	if key == "esc" || key == "left" {
+		u.pop()
+		return nil
 	}
 	if !u.loaded {
 		return nil
 	}
-	rows := u.rows()
-	u.selection = min(u.selection, max(0, len(rows)-1))
-	switch strings.ToLower(key) {
+	switch key {
 	case "up":
-		u.selection = max(0, u.selection-1)
+		if sel < 0 {
+			u.setScroll(s.scroll - 1)
+		} else if next := move(s.rows, sel, -1); next != sel {
+			u.setSel(next)
+		} else if len(u.levels) == 0 {
+			u.tabFocus = true
+		}
+		return nil
 	case "down":
-		u.selection = min(max(0, len(rows)-1), u.selection+1)
+		if sel < 0 {
+			u.setScroll(s.scroll + 1)
+		} else {
+			u.setSel(move(s.rows, sel, 1))
+		}
+		return nil
+	}
+	if len(u.levels) == 0 {
+		return u.listKey(lower, s)
+	}
+	if u.kind() == "preview" && lower == "d" {
+		u.push(level{kind: "diff"})
+		return nil
+	}
+	if (key == "enter" || key == "right") && sel >= 0 {
+		return u.levelAction(s.rows[sel], key == "enter")
+	}
+	return nil
+}
+
+// browsing is true where the global letters work: the tab bar, the lists
+// and the read-only detail views.
+func (u *ui) browsing() bool {
+	switch u.kind() {
+	case "", "port", "nic", "ssh", "history", "history-diff":
+		return true
+	}
+	return false
+}
+
+func (u *ui) setSel(sel int) {
+	if l := u.top(); l != nil {
+		l.sel = sel
+	} else {
+		u.selections[u.tab] = sel
+	}
+}
+
+func (u *ui) setScroll(scroll int) {
+	if l := u.top(); l != nil {
+		l.scroll = max(0, scroll)
+	}
+}
+
+func move(rows []row, sel, step int) int {
+	for i := sel + step; i >= 0 && i < len(rows); i += step {
+		if !rows[i].Info {
+			return i
+		}
+	}
+	return sel
+}
+
+// clampSel keeps a selection on a selectable row, or returns -1 when the
+// rows are read-only.
+func clampSel(rows []row, sel int) int {
+	if sel >= 0 && sel < len(rows) && !rows[sel].Info {
+		return sel
+	}
+	if sel >= len(rows) {
+		sel = len(rows) - 1
+	}
+	if sel < 0 {
+		sel = 0
+	}
+	for i := sel; i < len(rows); i++ {
+		if !rows[i].Info {
+			return i
+		}
+	}
+	for i := sel; i >= 0; i-- {
+		if i < len(rows) && !rows[i].Info {
+			return i
+		}
+	}
+	return -1
+}
+
+func (u *ui) listKey(key string, s screen) tea.Cmd {
+	switch key {
 	case "a":
-		return u.prepare("")
+		if u.tab == tabFirewall || u.tab == tabNetwork {
+			return u.prepare("")
+		}
 	case "o":
-		if u.view.Pending == nil {
-			u.tab, u.selection = 0, 0
+		if u.tab == tabFirewall && u.view.Pending == nil {
 			u.edit(row{ID: "port", Index: -1}, "")
 		}
 	case "l":
-		if u.view.Pending == nil {
-			u.mode = "lock"
+		if u.tab == tabFirewall && u.view.Pending == nil {
+			u.push(level{kind: "lock", sel: -1})
 		}
-	case "c":
-		if u.view.Pending != nil {
-			u.mode = "confirm"
-		}
-	case "enter", "space":
-		if len(rows) != 0 {
-			return u.selectRow(rows[u.selection], key == "space")
+	case "enter", "right", "space":
+		if s.sel >= 0 {
+			return u.listAction(s.rows[s.sel], key)
 		}
 	}
 	return nil
 }
 
-func (u *ui) rows() []row {
-	switch u.tab {
-	case 0:
-		ssh := "SSH allowance · " + onOff(u.draft.SSH)
-		rows := []row{
-			{ID: "deny", Text: "Default deny incoming · " + onOff(u.draft.Deny)},
-			{ID: "ssh", Text: ssh},
-			{ID: "ssh-port", Text: fmt.Sprintf("  SSH port · %d/tcp", u.draft.SSHPort)},
-			{ID: "ssh-source", Text: "  SSH source · " + sourceName(u.draft.SSHSource)},
-			{ID: "ping", Text: "Allow ping · " + onOff(u.draft.Ping)},
-		}
-		for i, p := range u.draft.Ports {
-			rows = append(rows, row{"port", "Open " + p.String(), i})
-		}
-		rows = append(rows, row{ID: "port", Text: "Add open port", Index: -1})
-		for i, f := range u.draft.Forwards {
-			rows = append(rows, row{"forward", "Forward " + f.Listen.String() + " → " + f.Target.String(), i})
-		}
-		return append(rows, row{ID: "forward", Text: "Add port forward", Index: -1}, row{ID: "apply", Text: "Apply"})
-	case 1:
-		rows := []row{}
-		for i, nic := range u.view.Networks {
-			rows = append(rows, row{"nic", nic.String(), i})
-		}
-		nat := "NAT · off"
-		if u.draft.NAT != (natPair{}) {
-			nat = "NAT · " + u.draft.NAT.LAN + " → " + u.draft.NAT.WAN
-		}
-		ipv6 := u.view.IPv6
-		if u.ipv6 != nil {
-			ipv6 = !*u.ipv6
-		}
-		return append(rows,
-			row{ID: "nat", Text: nat},
-			row{ID: "ipv6", Text: "IPv6 · " + onOff(ipv6)},
-			row{ID: "apply", Text: "Apply"})
-	case 2:
-		var rows []row
-		for i, l := range u.view.Ports.Listeners {
-			label := l.Access
-			if l.Published && !l.Addr.IsLoopback() {
-				label = "⚠ " + label
-			}
-			rows = append(rows, row{"listener", fmt.Sprintf("%-10s %-22s  %s  ·  %s", l.Port, l.Addr, label, l.Owner), i})
-		}
-		if len(rows) == 0 {
-			rows = append(rows, row{Text: "No listening ports found"})
-		}
-		if u.view.Ports.Docker != "" {
-			rows = append(rows, row{Text: "Docker · " + u.view.Ports.Docker})
-		}
-		for _, network := range u.view.Ports.Networks {
-			rows = append(rows, row{Text: "Docker network · " + network})
-		}
-		if u.view.Ports.Error != "" {
-			rows = append(rows, row{Text: u.view.Ports.Error})
-		}
-		return rows
-	case 3:
-		s := u.view.SSH
-		if s.Error != "" {
-			return []row{{Text: s.Error}}
-		}
-		activation := "ssh.service · service activation"
-		if s.Socket {
-			activation = "ssh.socket · socket activation"
-		}
-		duo := onOff(s.Duo)
-		if s.Duo && !s.ManagedDuo {
-			duo += " · managed in /etc/pam.d/sshd"
-		}
-		rows := []row{
-			{ID: "sshd-port", Text: "SSH ports · " + sshPortsText(s.Ports) + " · " + activation},
-			{ID: "sshd-root", Text: "Root login · " + s.Root},
-			{ID: "sshd-users", Text: "All users · " + s.Users},
-			{ID: "sshd-duo", Text: "Duo · " + duo},
-			{Text: "Login · " + s.Login},
-		}
-		for _, conflict := range s.Conflicts {
-			rows = append(rows, row{Text: "Conflicting SSH setting · " + terminalText(conflict)})
-		}
-		return rows
-	case 6:
-		var rows []row
-		for i, h := range u.view.History {
-			line := fmt.Sprintf("%s  ·  %s  ·  %s  ·  %s", h.Time.Local().Format("2006-01-02 15:04:05"),
-				terminalText(h.User), h.Status, terminalText(h.Summary))
-			rows = append(rows, row{"restore", line, i})
-		}
-		if len(rows) == 0 {
-			rows = append(rows, row{Text: "History starts with the original configuration before the first apply."})
-		}
-		return rows
-	default:
-		return []row{{Text: tabs[u.tab] + " coming"}}
-	}
-}
-
-func (u *ui) selectRow(r row, space bool) tea.Cmd {
+// listAction handles a row of a tab's list. Enter selects, → only opens a
+// deeper level, and Space toggles or removes.
+func (u *ui) listAction(r row, key string) tea.Cmd {
+	opens := key != "space"
 	switch r.ID {
-	case "listener", "nic":
-		u.mode, u.field, u.scroll = r.ID, r, 0
+	case "pending":
+		if opens {
+			u.push(level{kind: "confirm", sel: -1})
+		}
 		return nil
 	case "apply":
-		return u.prepare("")
+		if opens {
+			return u.prepare("")
+		}
+		return nil
+	case "port-group":
+		if opens {
+			u.push(level{kind: "port", key: r.Key, sel: -1})
+		}
+		return nil
+	case "nic":
+		if opens {
+			u.push(level{kind: "nic", key: r.Key, sel: -1})
+		}
+		return nil
+	case "ssh-setting":
+		if opens {
+			u.push(level{kind: "ssh", key: r.Key, sel: -1})
+			return loadSSHDetail(r.Key, u.view.SSH.Socket)
+		}
+		return nil
+	case "history":
+		if opens {
+			u.push(level{kind: "history", key: r.Key, sel: -1})
+			return loadHistoryDetail(r.Key, u.view.History)
+		}
+		return nil
+	case "":
+		return nil
+	}
+	if key == "right" && (r.ID == "deny" || r.ID == "ssh" || r.ID == "ping" || r.ID == "ipv6") {
+		return nil
 	}
 	if u.view.Pending != nil {
 		u.err = "An apply is pending."
@@ -327,49 +486,43 @@ func (u *ui) selectRow(r row, space bool) tea.Cmd {
 	case "ping":
 		u.draft.Ping = !u.draft.Ping
 	case "ssh-port":
-		u.edit(r, fmt.Sprint(u.draft.SSHPort))
+		if opens {
+			u.edit(r, fmt.Sprint(u.draft.SSHPort))
+		}
 	case "ssh-source":
-		seed := ""
-		if u.draft.SSHSource.IsValid() {
-			seed = u.draft.SSHSource.String()
+		if opens {
+			seed := ""
+			if u.draft.SSHSource.IsValid() {
+				seed = u.draft.SSHSource.String()
+			}
+			u.edit(r, seed)
 		}
-		u.edit(r, seed)
-	case "sshd-port":
-		u.edit(r, "")
-	case "sshd-root":
-		keys := !u.view.SSH.RootKeys
-		return u.prepareSSH(sshRequest{RootKeys: &keys})
-	case "sshd-users":
-		keys := !u.view.SSH.AllKeys
-		return u.prepareSSH(sshRequest{AllKeys: &keys})
-	case "sshd-duo":
-		if u.view.SSH.Duo {
-			return u.prepareSSH(sshRequest{DisableDuo: true})
-		}
-		u.clearDuoInput()
-		u.edit(row{ID: "duo-integration"}, "")
-	case "port":
-		if r.Index < 0 {
+	case "port", "forward":
+		switch {
+		case r.Index < 0 && opens:
 			u.edit(r, "")
-		} else if space {
-			u.draft.Ports = slices.Delete(u.draft.Ports, r.Index, r.Index+1)
-		} else {
-			u.edit(r, u.draft.Ports[r.Index].String())
+		case r.Index < 0:
+		case !opens && r.ID == "port":
+			u.draft.Ports = without(u.draft.Ports, r.Index)
+		case !opens:
+			u.draft.Forwards = without(u.draft.Forwards, r.Index)
+		case r.ID == "port":
+			u.push(level{kind: "open-port", index: r.Index, sel: -1})
+		default:
+			u.push(level{kind: "forward-item", index: r.Index, sel: -1})
 		}
-	case "forward":
-		if r.Index < 0 {
-			u.edit(r, "")
-		} else if space {
-			u.draft.Forwards = slices.Delete(u.draft.Forwards, r.Index, r.Index+1)
-		} else {
-			f := u.draft.Forwards[r.Index]
-			u.edit(r, f.Listen.String()+" "+f.Target.String())
+	case "lock":
+		if opens {
+			u.push(level{kind: "lock", sel: -1})
 		}
 	case "nat":
-		if space && u.draft.NAT != (natPair{}) {
+		if !opens && u.draft.NAT != (natPair{}) {
 			u.draft.NAT = natPair{}
+		} else if len(u.natCards("")) < 2 {
+			u.err = "NAT needs two non-loopback interfaces."
 		} else {
-			u.pickInterface("lan")
+			u.nat = u.draft.NAT
+			u.push(level{kind: "nat", sel: -1})
 		}
 	case "ipv6":
 		if u.ipv6 == nil {
@@ -378,15 +531,163 @@ func (u *ui) selectRow(r row, space bool) tea.Cmd {
 		} else {
 			u.ipv6 = nil
 		}
+	}
+	return nil
+}
+
+// levelAction handles a selectable row inside a level. → opens the next
+// level but never changes anything; only Enter acts.
+func (u *ui) levelAction(r row, enter bool) tea.Cmd {
+	switch r.ID {
+	case "show-diff":
+		u.push(level{kind: "diff"})
+		return nil
+	case "history-diff":
+		u.push(level{kind: "history-diff", key: r.Key})
+		return nil
 	case "restore":
-		return u.prepare(u.view.History[r.Index].ID)
+		return u.prepare(r.Key)
+	case "nat-pair":
+		side := "lan"
+		if u.top().focus == 1 {
+			side = "wan"
+		}
+		u.push(level{kind: "nat-pick", key: side, sel: -1})
+		return nil
+	}
+	if enter {
+		switch r.ID {
+		case "apply-now":
+			p := u.preview
+			u.preview = plan{}
+			u.levels, u.busy = nil, true
+			return func() tea.Msg {
+				if p.SSH != nil {
+					defer clear(p.SSH.credential)
+				}
+				state, err := startApply(p, u.login)
+				if err != nil {
+					return viewMsg{err: err}
+				}
+				notice := "Applied temporarily. Confirm before the countdown ends."
+				if state.RequiresSSH {
+					notice = "To keep the change, " + state.confirmInstruction() + "."
+				}
+				return getView(true, notice)()
+			}
+		case "confirm-now":
+			u.pop()
+			u.busy = true
+			return func() tea.Msg {
+				notice, err := confirmApply(u.login.ssh)
+				if err != nil {
+					return viewMsg{err: err}
+				}
+				return getView(true, notice)()
+			}
+		case "lock-now":
+			u.pop()
+			u.busy = true
+			return afterWork("Firewall locked until nwall init or reboot.", func() error { return temporaryLock(u.login.ssh) })
+		}
+	}
+	if u.view.Pending != nil {
+		u.err = "An apply is pending."
+		return nil
+	}
+	switch {
+	case r.ID == "port-edit":
+		u.edit(row{ID: "port", Index: r.Index}, u.draft.Ports[r.Index].String())
+		return nil
+	case r.ID == "forward-edit":
+		f := u.draft.Forwards[r.Index]
+		u.edit(row{ID: "forward", Index: r.Index}, f.Listen.String()+" "+f.Target.String())
+		return nil
+	case r.ID == "sshd-port":
+		u.edit(row{ID: "sshd-port"}, "")
+		return nil
+	case r.ID == "sshd-duo" && !u.view.SSH.Duo:
+		u.clearDuoInput()
+		u.edit(row{ID: "duo-integration"}, "")
+		return nil
+	case !enter:
+		return nil
+	}
+	switch r.ID {
+	case "nat-card":
+		if u.top().key == "lan" {
+			u.nat.LAN = r.Key
+		} else {
+			u.nat.WAN = r.Key
+		}
+		u.pop()
+		if u.nat.LAN != "" && u.nat.WAN != "" {
+			u.draft.NAT = u.nat
+		}
+	case "nat-off":
+		u.draft.NAT, u.nat = natPair{}, natPair{}
+		u.pop()
+	case "port-remove":
+		u.draft.Ports = without(u.draft.Ports, r.Index)
+		u.pop()
+	case "forward-remove":
+		u.draft.Forwards = without(u.draft.Forwards, r.Index)
+		u.pop()
+	case "sshd-root":
+		keys := !u.view.SSH.RootKeys
+		return u.prepareSSH(sshRequest{RootKeys: &keys})
+	case "sshd-users":
+		keys := !u.view.SSH.AllKeys
+		return u.prepareSSH(sshRequest{AllKeys: &keys})
+	case "sshd-duo":
+		return u.prepareSSH(sshRequest{DisableDuo: true})
+	}
+	return nil
+}
+
+func (u *ui) editKey(key, value string) tea.Cmd {
+	u.err = ""
+	switch key {
+	case "esc":
+		u.pop()
+	case "enter":
+		if u.field.ID == "sshd-port" || strings.HasPrefix(u.field.ID, "duo-") {
+			return u.finishSSHEdit()
+		}
+		if err := u.finishEdit(); err != nil {
+			u.err = err.Error()
+		}
+	case "left":
+		u.cursor = max(0, u.cursor-1)
+	case "right":
+		u.cursor = min(len(u.buffer), u.cursor+1)
+	case "home":
+		u.cursor = 0
+	case "end":
+		u.cursor = len(u.buffer)
+	case "backspace":
+		if u.cursor > 0 {
+			u.buffer = slices.Delete(u.buffer, u.cursor-1, u.cursor)
+			u.cursor--
+		}
+	case "delete":
+		if u.cursor < len(u.buffer) {
+			u.buffer = slices.Delete(u.buffer, u.cursor, u.cursor+1)
+		}
+	default:
+		u.insertText(value)
 	}
 	return nil
 }
 
 func (u *ui) edit(r row, value string) {
-	u.mode, u.field, u.buffer = "edit", r, []rune(value)
+	u.field, u.buffer = r, []rune(value)
 	u.cursor = len(u.buffer)
+	if u.kind() == "edit" {
+		*u.top() = level{kind: "edit"}
+	} else {
+		u.push(level{kind: "edit"})
+	}
 }
 
 func (u *ui) finishEdit() error {
@@ -451,120 +752,23 @@ func (u *ui) finishEdit() error {
 			u.draft.Forwards[index] = f
 		}
 	}
-	u.mode = ""
+	u.pop()
+	if k := u.kind(); k == "open-port" || k == "forward-item" {
+		u.pop()
+	}
 	return nil
 }
 
-func (u *ui) pickInterface(mode string) {
-	u.mode, u.scroll, u.choices = mode, 0, nil
+// natCards lists the cards NAT can use, leaving out the one picked for the
+// other side.
+func (u *ui) natCards(other string) []nicView {
+	var cards []nicView
 	for _, nic := range u.view.Networks {
-		if nic.Name != "lo" && (mode == "lan" || nic.Name != u.lan) && validInterface(nic.Name) {
-			u.choices = append(u.choices, nic.Name)
+		if nic.Name != "lo" && nic.Name != other && validInterface(nic.Name) {
+			cards = append(cards, nic)
 		}
 	}
-	if mode == "lan" && len(u.choices) < 2 {
-		u.err, u.mode = "NAT needs two non-loopback interfaces.", ""
-	}
-}
-
-func (u *ui) modalKey(key, value string) tea.Cmd {
-	u.err = ""
-	switch u.mode {
-	case "edit":
-		switch key {
-		case "enter":
-			if u.field.ID == "sshd-port" || strings.HasPrefix(u.field.ID, "duo-") {
-				return u.finishSSHEdit()
-			}
-			if err := u.finishEdit(); err != nil {
-				u.err = err.Error()
-			}
-		case "left":
-			u.cursor = max(0, u.cursor-1)
-		case "right":
-			u.cursor = min(len(u.buffer), u.cursor+1)
-		case "home":
-			u.cursor = 0
-		case "end":
-			u.cursor = len(u.buffer)
-		case "backspace":
-			if u.cursor > 0 {
-				u.buffer = slices.Delete(u.buffer, u.cursor-1, u.cursor)
-				u.cursor--
-			}
-		case "delete":
-			if u.cursor < len(u.buffer) {
-				u.buffer = slices.Delete(u.buffer, u.cursor, u.cursor+1)
-			}
-		default:
-			u.insertText(value)
-		}
-	case "lan", "wan":
-		switch key {
-		case "up":
-			u.scroll = max(0, u.scroll-1)
-		case "down":
-			u.scroll = min(len(u.choices)-1, u.scroll+1)
-		case "enter":
-			choice := u.choices[u.scroll]
-			if u.mode == "lan" {
-				u.lan = choice
-				u.pickInterface("wan")
-			} else {
-				u.draft.NAT = natPair{u.lan, choice}
-				u.mode = ""
-			}
-		}
-	case "preview", "diff", "help", "nic":
-		switch strings.ToLower(key) {
-		case "up":
-			u.scroll = max(0, u.scroll-1)
-		case "down":
-			u.scroll++
-		case "d":
-			if u.mode == "preview" {
-				u.mode, u.scroll = "diff", 0
-			}
-		case "enter":
-			if u.mode == "preview" {
-				p := u.preview
-				u.preview = plan{}
-				u.mode, u.busy = "", true
-				return func() tea.Msg {
-					if p.SSH != nil {
-						defer clear(p.SSH.credential)
-					}
-					state, err := startApply(p, u.login)
-					if err != nil {
-						return viewMsg{err: err}
-					}
-					notice := "Applied temporarily. Confirm before the countdown ends."
-					if state.RequiresSSH {
-						notice = "To keep the change, " + state.confirmInstruction() + "."
-					}
-					return getView(true, notice)()
-				}
-			}
-		}
-	case "confirm":
-		if key == "enter" && u.sshErr == nil && u.view.Pending != nil &&
-			canConfirm(u.view.Pending, u.login.ssh) && u.view.Pending.provenDuo(u.login.ssh) {
-			u.mode, u.busy = "", true
-			return func() tea.Msg {
-				notice, err := confirmApply(u.login.ssh)
-				if err != nil {
-					return viewMsg{err: err}
-				}
-				return getView(true, notice)()
-			}
-		}
-	case "lock":
-		if key == "enter" {
-			u.mode, u.busy = "", true
-			return afterWork("Firewall locked until nwall init or reboot.", func() error { return temporaryLock(u.login.ssh) })
-		}
-	}
-	return nil
+	return cards
 }
 
 func (u *ui) insertText(value string) {
@@ -582,7 +786,7 @@ func (u *ui) prepare(restore string) tea.Cmd {
 		return nil
 	}
 	if u.view.Pending != nil {
-		u.mode = "confirm"
+		u.push(level{kind: "confirm", sel: -1})
 		return nil
 	}
 	u.busy = true
@@ -601,8 +805,485 @@ func (u *ui) prepare(restore string) tea.Cmd {
 	}
 }
 
-func (u *ui) modalView() (string, []string, string, int) {
-	switch u.mode {
+// Lists
+
+const keysBrowse = "← Tab bar · Shift ← → Switch tab · R Refresh · ? Keys · Q Quit"
+
+func (u *ui) screen() screen {
+	if l := u.top(); l != nil {
+		s := u.levelScreen(*l)
+		s.rows = u.wrapRows(s.rows)
+		if s.sel == -2 {
+			s.sel = -1
+		} else {
+			s.sel = clampSel(s.rows, u.top().sel)
+		}
+		if s.sel < 0 {
+			s.keys = strings.Replace(s.keys, "↑ ↓ Move · Enter Select", "↑ ↓ Scroll", 1)
+		}
+		s.scroll = u.top().scroll
+		return s
+	}
+	if !u.loaded {
+		return screen{rows: []row{{Text: "Reading host state…", Info: true}}, sel: -1, keys: "R Refresh · Q Quit"}
+	}
+	s := u.listScreen()
+	s.rows = u.wrapRows(s.rows)
+	s.sel = clampSel(s.rows, u.selections[u.tab])
+	if u.tabFocus {
+		s.sel = -1
+		s.keys = "← → Tabs · ↓ Enter Open the list · R Refresh · ? Keys · Q Quit"
+	}
+	return s
+}
+
+// wrapRows wraps long read-only text lines instead of cutting them off.
+func (u *ui) wrapRows(rows []row) []row {
+	var out []row
+	for _, r := range rows {
+		if !r.Info || r.NoWrap || len(r.Cells) != 0 || ansi.StringWidth(r.Text) <= u.width-2 {
+			out = append(out, r)
+			continue
+		}
+		for i, line := range wrapText(r.Text, u.width-2) {
+			next := r
+			next.Text = line
+			if i > 0 {
+				next.Text = "  " + line
+			}
+			out = append(out, next)
+		}
+	}
+	return out
+}
+
+func wrapText(text string, width int) []string {
+	return strings.Split(ansi.Wrap(text, max(10, width), " "), "\n")
+}
+
+// pendingRows ends every list while an apply waits, so Confirm is reachable
+// with the arrows alone.
+func (u *ui) pendingRows() []row {
+	p := u.view.Pending
+	if p == nil {
+		return nil
+	}
+	return []row{{Info: true}, {ID: "pending", Palette: "warn",
+		Text: fmt.Sprintf("Apply pending · %d s left · Enter to confirm", remaining(p))}}
+}
+
+func (u *ui) listScreen() screen {
+	var s screen
+	switch u.tab {
+	case tabFirewall:
+		s.header = []cell{{text: "SETTING", width: 24}, {text: "VALUE", width: 30}, {text: "STATE"}}
+		s.rows = append(u.firewallRows(), u.pendingRows()...)
+		s.notes = []string{u.view.FirewallStatus + " · output accept"}
+		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · A Apply · O Open port · L Lock · " + keysBrowse
+	case tabNetwork:
+		s.header = []cell{{text: "CARD", width: 12}, {text: "STATE", width: 9}, {text: "NAT", width: 9}, {text: "ADDRESSES"}}
+		s.rows = append(u.networkRows(), u.pendingRows()...)
+		s.notes = []string{"IPv4 forwarding in the kernel · " + onOff(u.view.Forwarding)}
+		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · A Apply · " + keysBrowse
+	case tabPorts:
+		s.header = []cell{{text: "PORT", width: 9, right: true}, {text: "ADDRESS", width: 22}, {text: "VERDICT", width: 11}, {text: "PROCESS"}}
+		s.rows = append(u.portRows(), u.pendingRows()...)
+		if sel := clampSel(s.rows, u.selections[u.tab]); sel >= 0 && s.rows[sel].ID == "port-group" {
+			if g, ok := u.portGroup(s.rows[sel].Key); ok {
+				s.notes = append(s.notes, unique(reasons(g.listeners))...)
+			}
+		}
+		s.notes = append(s.notes, "Host firewall view. Upstream reachability is unknown.")
+		s.keys = "↑ ↓ Move · Enter Details · " + keysBrowse
+	case tabSSH:
+		s.header = []cell{{text: "SETTING", width: 13}, {text: "VALUE", width: 26}, {text: "NOTE"}}
+		s.rows = append(u.sshRows(), u.pendingRows()...)
+		s.keys = "↑ ↓ Move · Enter Details · " + keysBrowse
+	case tabHistory:
+		s.header = []cell{{text: "TIME", width: 19}, {text: "STATUS", width: 11}, {text: "USER", width: 10}, {text: "SUMMARY"}}
+		s.rows = append(u.historyRows(), u.pendingRows()...)
+		s.keys = "↑ ↓ Move · Enter Details · " + keysBrowse
+	default:
+		s.rows = append([]row{{Text: tabs[u.tab] + " coming", Info: true}}, u.pendingRows()...)
+		s.keys = keysBrowse
+	}
+	if u.view.Pending != nil {
+		s.keys = strings.Replace(s.keys, "R Refresh", "C Confirm · R Refresh", 1)
+	}
+	return s
+}
+
+func (u *ui) firewallRows() []row {
+	d, saved := u.draft, u.view.Firewall
+	changed := func(same func(firewall) bool) string {
+		if saved == nil {
+			return "not applied"
+		}
+		if !same(*saved) {
+			return "not applied"
+		}
+		return ""
+	}
+	setting := func(id, label, value, state string, index int) row {
+		return row{ID: id, Index: index, Cells: []cell{{text: label, width: 24}, {text: value, width: 30},
+			{text: state, palette: "accent"}}}
+	}
+	action := func(id, label, value string) row {
+		return row{ID: id, Index: -1, Cells: []cell{{text: label, width: 24}, {text: value, palette: "dim"}}}
+	}
+	rows := []row{
+		setting("deny", "Default deny incoming", onOff(d.Deny), changed(func(f firewall) bool { return f.Deny == d.Deny }), 0),
+		setting("ssh", "SSH allowance", onOff(d.SSH), changed(func(f firewall) bool { return f.SSH == d.SSH }), 0),
+		setting("ssh-port", "  SSH port", fmt.Sprintf("%d/tcp", d.SSHPort), changed(func(f firewall) bool { return f.SSHPort == d.SSHPort }), 0),
+		setting("ssh-source", "  SSH source", sourceName(d.SSHSource), changed(func(f firewall) bool { return f.SSHSource == d.SSHSource }), 0),
+		setting("ping", "Allow ping", onOff(d.Ping), changed(func(f firewall) bool { return f.Ping == d.Ping }), 0),
+	}
+	for i, p := range d.Ports {
+		rows = append(rows, setting("port", "Open port", p.String(), changed(func(f firewall) bool { return slices.Contains(f.Ports, p) }), i))
+	}
+	rows = append(rows, action("port", "Add open port…", ""))
+	for i, f := range d.Forwards {
+		rows = append(rows, setting("forward", "Port forward", f.Listen.String()+" → "+f.Target.String(),
+			changed(func(s firewall) bool { return slices.Contains(s.Forwards, f) }), i))
+	}
+	rows = append(rows, action("forward", "Add port forward…", ""))
+	rows = append(rows, action("lock", "Lock the firewall…", "block inbound until init or reboot"))
+	return append(rows, action("apply", "Apply…", "preview the changes"))
+}
+
+func (u *ui) networkRows() []row {
+	var rows []row
+	saved := natPair{}
+	if u.view.Firewall != nil {
+		saved = u.view.Firewall.NAT
+	}
+	for _, nic := range u.view.Networks {
+		role := ""
+		switch nic.Name {
+		case saved.LAN:
+			role = "inside"
+		case saved.WAN:
+			role = "outside"
+		}
+		rows = append(rows, row{ID: "nic", Key: nic.Name, Cells: []cell{
+			{text: terminalText(nic.Name), width: 12}, {text: nic.State, width: 9, palette: statePalette(nic.State)},
+			{text: role, width: 9}, {text: addressSummary(nic.Addresses)}}})
+	}
+	nat, state := "off", ""
+	if u.draft.NAT != (natPair{}) {
+		nat = u.draft.NAT.LAN + " → " + u.draft.NAT.WAN
+	}
+	if u.view.Firewall == nil || u.draft.NAT != saved {
+		state = "not applied"
+	}
+	ipv6, ipv6State := u.view.IPv6, ""
+	if u.ipv6 != nil {
+		ipv6, ipv6State = !*u.ipv6, "not applied"
+	}
+	setting := func(id, label, value, state string) row {
+		return row{ID: id, Cells: []cell{{text: label, width: 12}, {text: value, width: 20}, {text: state, palette: "accent"}}}
+	}
+	apply := row{ID: "apply", Cells: []cell{{text: "Apply…", width: 12}, {text: "preview the changes", palette: "dim"}}}
+	return append(rows, setting("nat", "NAT", nat, state), setting("ipv6", "IPv6", onOff(ipv6), ipv6State), apply)
+}
+
+func statePalette(state string) string {
+	switch state {
+	case "up":
+		return "allow"
+	case "down":
+		return "dim"
+	}
+	return "warn"
+}
+
+type portGroup struct {
+	port      port
+	listeners []listener
+}
+
+func groupPorts(listeners []listener) []portGroup {
+	var groups []portGroup
+	for _, l := range listeners {
+		if n := len(groups); n > 0 && groups[n-1].port == l.Port {
+			groups[n-1].listeners = append(groups[n-1].listeners, l)
+		} else {
+			groups = append(groups, portGroup{l.Port, []listener{l}})
+		}
+	}
+	return groups
+}
+
+func (u *ui) portGroup(key string) (portGroup, bool) {
+	for _, g := range groupPorts(u.view.Ports.Listeners) {
+		if g.port.String() == key {
+			return g, true
+		}
+	}
+	return portGroup{}, false
+}
+
+// verdict turns a host firewall verdict into one word and its colour.
+func verdict(access string) (string, string) {
+	palette := listenerColor(listener{Access: access})
+	switch access {
+	case "Allowed by host firewall":
+		return "allowed", palette
+	case "Blocked":
+		return "blocked", palette
+	case "Local only":
+		return "local only", palette
+	case "Docker published":
+		return "published", palette
+	case "Conditional host access":
+		return "conditional", palette
+	}
+	return "uncertain", palette
+}
+
+func combinedVerdict(listeners []listener) (string, string) {
+	word, palette := "", ""
+	for _, l := range listeners {
+		w, p := verdict(l.Access)
+		if word == "" {
+			word, palette = w, p
+		} else if w != word {
+			return "mixed", "warn"
+		}
+	}
+	return word, palette
+}
+
+func (g portGroup) family(family string) (string, string) {
+	var listeners []listener
+	for _, l := range g.listeners {
+		if addressFamily(l.Addr) == family {
+			listeners = append(listeners, l)
+		}
+	}
+	if len(listeners) == 0 {
+		// nwall does not read IPV6_V6ONLY, so a :: listener may or may not take IPv4.
+		if family == "ip" && slices.ContainsFunc(g.listeners, func(l listener) bool { return l.Addr == netip.IPv6Unspecified() }) {
+			return "no IPv4 listener · the :: listener may accept IPv4 too", "dim"
+		}
+		return "not listening", "dim"
+	}
+	return combinedVerdict(listeners)
+}
+
+func (g portGroup) column(value func(listener) string) []string {
+	var values []string
+	for _, l := range g.listeners {
+		values = append(values, value(l))
+	}
+	return unique(values)
+}
+
+func reasons(listeners []listener) []string {
+	var values []string
+	for _, l := range listeners {
+		values = append(values, l.Reason)
+	}
+	return values
+}
+
+func unique(values []string) []string {
+	var out []string
+	for _, v := range values {
+		if v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (u *ui) portRows() []row {
+	var rows []row
+	for _, g := range groupPorts(u.view.Ports.Listeners) {
+		word, palette := combinedVerdict(g.listeners)
+		rows = append(rows, row{ID: "port-group", Key: g.port.String(), Cells: []cell{
+			{text: g.port.String(), width: 9, right: true},
+			{text: strings.Join(g.column(func(l listener) string { return l.Addr.String() }), ", "), width: 22},
+			{text: word, width: 11, palette: palette},
+			{text: strings.Join(g.column(func(l listener) string { return l.Owner }), ", ")}}})
+	}
+	if len(rows) == 0 {
+		rows = append(rows, row{Text: "No listening ports found", Info: true})
+	}
+	info := func(label, value string) row {
+		return row{Info: true, Palette: "dim", Cells: []cell{{text: label, width: 9, right: true}, {text: value}}}
+	}
+	if u.view.Ports.Docker != "" {
+		rows = append(rows, info("Docker", u.view.Ports.Docker))
+	}
+	for _, network := range u.view.Ports.Networks {
+		rows = append(rows, info("network", network))
+	}
+	if u.view.Ports.Error != "" {
+		rows = append(rows, row{Text: u.view.Ports.Error, Palette: "warn", Info: true})
+	}
+	return rows
+}
+
+func (u *ui) historyRows() []row {
+	var rows []row
+	for _, h := range u.view.History {
+		rows = append(rows, row{ID: "history", Key: h.ID, Cells: []cell{
+			{text: h.Time.Local().Format("2006-01-02 15:04:05"), width: 19},
+			{text: h.Status, width: 11, palette: historyPalette(h.Status)},
+			{text: terminalText(h.User), width: 10}, {text: terminalText(h.Summary)}}})
+	}
+	if len(rows) == 0 {
+		rows = append(rows, row{Text: "History starts with the original configuration before the first apply.", Info: true})
+	}
+	return rows
+}
+
+func historyPalette(status string) string {
+	switch status {
+	case "confirmed":
+		return "allow"
+	case "rolled back":
+		return "warn"
+	case "failed":
+		return "block"
+	case "pending":
+		return "accent"
+	}
+	return "dim"
+}
+
+// Levels
+
+func (u *ui) levelScreen(l level) screen {
+	keysDetail := "↑ ↓ Scroll · Esc Back · Shift ← → Switch tab · R Refresh · Q Quit"
+	keysActions := "↑ ↓ Move · Enter Select · Esc Back · Shift ← → Switch tab · R Refresh · Q Quit"
+	if u.view.Pending != nil {
+		keysDetail = strings.Replace(keysDetail, "R Refresh", "C Confirm · R Refresh", 1)
+		keysActions = strings.Replace(keysActions, "R Refresh", "C Confirm · R Refresh", 1)
+	}
+	label := func(text string) cell { return cell{text: text, width: 12, palette: "dim"} }
+	switch l.kind {
+	case "port":
+		g, ok := u.portGroup(l.key)
+		if !ok {
+			return screen{rows: []row{{Text: "This port is no longer listening.", Info: true}}, keys: keysDetail}
+		}
+		word, palette := combinedVerdict(g.listeners)
+		info := func(name, value, palette string) row {
+			return row{Info: true, Cells: []cell{label(name), {text: value, palette: palette}}}
+		}
+		rows := []row{
+			info("Process", strings.Join(g.column(func(l listener) string { return l.Owner }), ", "), ""),
+			info("Address", strings.Join(g.column(func(l listener) string { return l.Addr.String() }), ", "), ""),
+			info("Verdict", word, palette),
+		}
+		for i, reason := range unique(reasons(g.listeners)) {
+			name := ""
+			if i == 0 {
+				name = "Why"
+			}
+			rows = append(rows, info(name, reason, ""))
+		}
+		v4, p4 := g.family("ip")
+		v6, p6 := g.family("ip6")
+		l0 := g.listeners[0]
+		rows = append(rows, row{Info: true}, info("IPv4", v4, p4), info("IPv6", v6, p6), row{Info: true},
+			row{Info: true, Cells: []cell{label("Allowed"), {text: fmt.Sprint(l0.Accepted), width: 12, right: true}, {text: "packets since last reload", palette: "dim"}}},
+			row{Info: true, Cells: []cell{label("Dropped"), {text: fmt.Sprint(l0.Dropped), width: 12, right: true}, {text: "packets since last reload", palette: "dim"}}})
+		if len(g.listeners) > 1 {
+			rows = append(rows, row{Info: true})
+			for i, x := range g.listeners {
+				name := ""
+				if i == 0 {
+					name = "Listeners"
+				}
+				w, p := verdict(x.Access)
+				rows = append(rows, row{Info: true, Cells: []cell{label(name), {text: x.Addr.String(), width: 22},
+					{text: w, width: 11, palette: p}, {text: x.Owner}}})
+			}
+		}
+		return screen{rows: rows, keys: keysDetail, notes: []string{"Host firewall view. Upstream reachability is unknown."}}
+	case "nic":
+		var nic *nicView
+		for i := range u.view.Networks {
+			if u.view.Networks[i].Name == l.key {
+				nic = &u.view.Networks[i]
+			}
+		}
+		if nic == nil {
+			return screen{rows: []row{{Text: "This card is no longer present.", Info: true}}, keys: keysDetail}
+		}
+		rows := []row{{Info: true, Cells: []cell{label("State"), {text: nic.State, palette: statePalette(nic.State)}}}}
+		for i, address := range nic.Addresses {
+			name := ""
+			if i == 0 {
+				name = "Addresses"
+			}
+			rows = append(rows, row{Info: true, Cells: []cell{label(name), {text: address, width: 42}, {text: addressScope(address), palette: "dim"}}})
+		}
+		if len(nic.Addresses) == 0 {
+			rows = append(rows, row{Info: true, Cells: []cell{label("Addresses"), {text: "none"}}})
+		}
+		rows = append(rows, row{Info: true}, row{Info: true, Cells: []cell{label("NAT"), {text: u.natRole(nic.Name)}}})
+		return screen{rows: rows, keys: keysDetail}
+	case "nat":
+		value := func(name string, focused bool) string {
+			if name == "" {
+				name = "choose"
+			}
+			if focused && l.sel <= 0 {
+				return color("selected", "‹"+name+"›")
+			}
+			return color("text", " "+name+" ")
+		}
+		pair := color("text", "from ") + value(u.nat.LAN, l.focus == 0) + color("text", "  →  to ") + value(u.nat.WAN, l.focus == 1)
+		rows := []row{
+			{ID: "nat-pair", Cells: []cell{{text: "NAT", width: 12}, {text: pair, palette: "raw"}}},
+			{Info: true},
+			{Info: true, Palette: "dim", Text: "Traffic from the inside card leaves through the outside card with its address."},
+		}
+		if u.draft.NAT != (natPair{}) {
+			rows = append(rows, row{Info: true}, row{ID: "nat-off", Text: "Turn NAT off"})
+		}
+		return screen{rows: rows, keys: "↑ ↓ Move · ← → From or to · Enter Choose · Esc Back"}
+	case "nat-pick":
+		other, current := u.nat.LAN, u.nat.WAN
+		if l.key == "lan" {
+			other, current = u.nat.WAN, u.nat.LAN
+		}
+		var rows []row
+		for _, nic := range u.natCards(other) {
+			rows = append(rows, row{ID: "nat-card", Key: nic.Name, Cells: []cell{{text: terminalText(nic.Name), width: 12},
+				{text: nic.State, width: 9, palette: statePalette(nic.State)}, {text: addressSummary(nic.Addresses)}}})
+		}
+		if l.sel < 0 {
+			for i, r := range rows {
+				if r.Key == current {
+					u.top().sel = i
+				}
+			}
+		}
+		title := "Inside card: traffic from this network is translated"
+		if l.key == "wan" {
+			title = "Outside card: translated traffic leaves here"
+		}
+		return screen{title: title, rows: rows, keys: "↑ ↓ Move · Enter Choose · Esc Back"}
+	case "ssh":
+		rows, ok := u.sshDetail[l.key]
+		if !ok {
+			rows = []row{{Text: "Reading sshd settings…", Info: true}}
+		}
+		rows = append(slices.Clone(rows), u.sshActions(l.key)...)
+		return screen{header: []cell{{text: "OPTION", width: 30}, {text: "EFFECTIVE VALUE AND THE FILE THAT SETS IT"}},
+			rows: rows, keys: keysActions}
+	case "history":
+		return u.historyScreen(l.key, keysActions)
+	case "history-diff":
+		d := u.history[l.key]
+		return screen{title: "Diff to the version before", rows: diffRows(d.diff), sel: -2, keys: "↑ ↓ Scroll · Esc Back"}
+	case "open-port", "forward-item":
+		return u.itemScreen(l)
 	case "edit":
 		labels := map[string]string{
 			"ssh-port": "SSH port", "ssh-source": "SSH source (blank for any source)",
@@ -614,155 +1295,371 @@ func (u *ui) modalView() (string, []string, string, int) {
 		if u.field.ID == "duo-secret" {
 			input = strings.Repeat("•", u.cursor) + "▏" + strings.Repeat("•", len(u.buffer)-u.cursor)
 		}
-		return labels[u.field.ID], []string{input}, "← → Move cursor · Enter Save edit · Esc Back", 0
-	case "lan", "wan":
-		var lines []string
-		for i, name := range u.choices {
-			lines = append(lines, highlighted(name, i == u.scroll, "text"))
-		}
-		return "Choose NAT " + strings.ToUpper(u.mode), lines, "↑ ↓ Select · Enter Choose · Esc Back", u.scroll
+		return screen{title: labels[u.field.ID], rows: []row{{Text: input, Palette: "selected", Info: true}},
+			keys: "← → Cursor · Enter Save · Esc Back"}
 	case "preview":
-		return u.preview.Summary, u.preview.Changes, "↑ ↓ Scroll · Enter Apply · D Diff · Esc Back", u.scroll
+		var rows []row
+		for _, change := range u.preview.Changes {
+			rows = append(rows, row{Text: change, Info: true})
+		}
+		rows = append(rows, row{Info: true}, row{ID: "apply-now", Text: "Apply"}, row{ID: "show-diff", Text: "Show the diff"})
+		return screen{title: u.preview.Summary, rows: rows, keys: "↑ ↓ Move · Enter Select · D Diff · Esc Back"}
 	case "diff":
-		return "Configuration diff", strings.Split(u.preview.diff(), "\n"),
-			"↑ ↓ Scroll · Esc Preview", u.scroll
-	case "listener":
-		if u.field.Index >= len(u.view.Ports.Listeners) {
-			return "Port list refreshed", nil, "Esc Back", 0
-		}
-		l := u.view.Ports.Listeners[u.field.Index]
-		return l.Port.String() + " · " + l.Addr.String(), listenerDetails(l), "Esc Back", 0
-	case "nic":
-		if u.field.Index >= len(u.view.Networks) {
-			return "Interface list refreshed", nil, "Esc Back", 0
-		}
-		nic := u.view.Networks[u.field.Index]
-		lines := nic.Addresses
-		if len(lines) == 0 {
-			lines = []string{"No addresses"}
-		}
-		return terminalText(nic.Name) + " · " + nic.State, lines, "↑ ↓ Scroll · Esc Back", u.scroll
+		return screen{title: "Configuration diff", rows: diffRows(u.preview.diff()), sel: -2, keys: "↑ ↓ Scroll · Esc Back"}
 	case "confirm":
 		p := u.view.Pending
-		if p == nil {
-			return "Apply finished", nil, "Esc Back", 0
+		switch {
+		case p == nil:
+			return screen{rows: []row{{Text: "Apply finished", Info: true}}, keys: "Esc Back"}
+		case u.sshErr != nil:
+			return screen{rows: []row{{Text: sshSessionText(u.login, u.sshErr), Info: true}}, keys: "Esc Back"}
+		case !canConfirm(p, u.login.ssh) || !p.provenDuo(u.login.ssh):
+			return screen{rows: []row{{Text: "To keep the change, " + p.confirmInstruction() + ".", Info: true}}, keys: "Esc Back"}
 		}
-		if u.sshErr != nil {
-			return "Confirm the apply", []string{sshSessionText(u.login, u.sshErr)}, "Esc Back", 0
-		}
-		if !canConfirm(p, u.login.ssh) || !p.provenDuo(u.login.ssh) {
-			return "Confirm the apply", []string{"To keep the change, " + p.confirmInstruction() + "."}, "Esc Back", 0
-		}
-		return "Confirm the apply", []string{"Keep the active rules and save them for boot."}, "Enter Confirm · Esc Back", 0
+		return screen{rows: []row{{Text: "Keep the active rules and save them for boot.", Info: true}, {Info: true},
+			{ID: "confirm-now", Text: "Confirm"}}, keys: "Enter Confirm · Esc Back"}
 	case "lock":
-		details := []string{"Block inbound host connections until nwall init or reboot.",
-			"Established connections to SSH listening ports stay open."}
-		return "Lock the firewall", details,
-			"Enter Lock · Esc Back", 0
-	default:
-		return "Keys", []string{
-			"← → Tabs · ↑ ↓ Rows · Enter Select or edit",
-			"Space toggles switches or removes the selected open port or forward.",
-			"A Apply · O Open port · L Lock · R Refresh · Q Quit",
-			"Esc returns without applying changes.",
-		}, "Esc Back", 0
+		return screen{rows: []row{
+			{Text: "Block inbound host connections until nwall init or reboot.", Info: true},
+			{Text: "Established connections to SSH listening ports stay open.", Info: true},
+			{Info: true}, {ID: "lock-now", Text: "Lock now"}}, keys: "Enter Lock · Esc Back"}
 	}
+	var rows []row
+	for _, line := range []string{
+		"Every tab is a list. ↑ ↓ move, Enter or → opens the line, Esc or ← goes back one level.",
+		"← in a list goes up to the tab bar, where ← → change the tab and ↓ or Enter go back into the list.",
+		"Shift ← → or Tab and Shift+Tab switch tabs from anywhere.",
+		"Enter changes or toggles the line. → only opens; Esc never changes anything.",
+		"Shortcuts: Space toggles a switch or removes an open port or forward.",
+		"A Apply · O Open port · L Lock · C Confirm · R Refresh · Q Quit",
+	} {
+		rows = append(rows, row{Text: line, Info: true})
+	}
+	return screen{rows: rows, sel: -2, keys: "Esc Back"}
 }
 
-func listenerDetails(l listener) []string {
-	return []string{l.Reason, fmt.Sprintf("nwall input counters · %d allowed, %d dropped · since last reload", l.Accepted, l.Dropped)}
+func (u *ui) natRole(name string) string {
+	if u.view.Firewall == nil || u.view.Firewall.NAT == (natPair{}) {
+		return "not used"
+	}
+	nat := u.view.Firewall.NAT
+	pair := nat.LAN + " → " + nat.WAN
+	switch name {
+	case nat.LAN:
+		return "inside card of " + pair
+	case nat.WAN:
+		return "outside card of " + pair
+	}
+	return "not used · NAT runs " + pair
+}
+
+func (u *ui) itemScreen(l level) screen {
+	keys := "↑ ↓ Move · Enter Select · Esc Back"
+	if l.kind == "open-port" && l.index < len(u.draft.Ports) {
+		value := u.draft.Ports[l.index].String()
+		return screen{title: "Open port " + value, rows: []row{
+			{ID: "port-edit", Index: l.index, Text: "Change " + value + "…"},
+			{ID: "port-remove", Index: l.index, Text: "Remove " + value}}, keys: keys}
+	}
+	if l.kind == "forward-item" && l.index < len(u.draft.Forwards) {
+		f := u.draft.Forwards[l.index]
+		return screen{title: "Port forward " + f.Listen.String() + " → " + f.Target.String(), rows: []row{
+			{ID: "forward-edit", Index: l.index, Text: "Change this forward…"},
+			{ID: "forward-remove", Index: l.index, Text: "Remove this forward"}}, keys: keys}
+	}
+	return screen{rows: []row{{Text: "This entry is no longer in the list.", Info: true}}, keys: "Esc Back"}
+}
+
+func (u *ui) historyScreen(id string, keys string) screen {
+	var entry *historyEntry
+	for i := range u.view.History {
+		if u.view.History[i].ID == id {
+			entry = &u.view.History[i]
+		}
+	}
+	if entry == nil {
+		return screen{rows: []row{{Text: "This version is no longer in History.", Info: true}}, keys: "Esc Back"}
+	}
+	label := func(text string) cell { return cell{text: text, width: 12, palette: "dim"} }
+	rows := []row{
+		{Info: true, Cells: []cell{label("Time"), {text: entry.Time.Local().Format("2006-01-02 15:04:05")}}},
+		{Info: true, Cells: []cell{label("Status"), {text: entry.Status, palette: historyPalette(entry.Status)}}},
+		{Info: true, Cells: []cell{label("User"), {text: terminalText(entry.User)}}},
+		{Info: true, Cells: []cell{label("Summary"), {text: terminalText(entry.Summary)}}},
+		{Info: true},
+	}
+	d, ok := u.history[id]
+	switch {
+	case !ok:
+		rows = append(rows, row{Info: true, Cells: []cell{label("Changes"), {text: "Reading…"}}})
+	case d.err != "":
+		rows = append(rows, row{Info: true, Cells: []cell{label("Changes"), {text: d.err, palette: "warn"}}})
+	default:
+		for i, change := range d.changes {
+			name := ""
+			if i == 0 {
+				name = "Changes"
+			}
+			rows = append(rows, row{Info: true, Cells: []cell{label(name), {text: terminalText(change)}}})
+		}
+	}
+	rows = append(rows, row{Info: true})
+	if ok && d.diff != "" {
+		rows = append(rows, row{ID: "history-diff", Key: id, Text: "Show the diff"})
+	}
+	rows = append(rows, row{ID: "restore", Key: id, Text: "Restore this version…"})
+	return screen{rows: rows, keys: keys}
+}
+
+func diffRows(diff string) []row {
+	var rows []row
+	for _, line := range strings.Split(strings.TrimSuffix(diff, "\n"), "\n") {
+		palette := "text"
+		switch {
+		case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"):
+			palette = "dim"
+		case strings.HasPrefix(line, "+"):
+			palette = "allow"
+		case strings.HasPrefix(line, "-"):
+			palette = "block"
+		case strings.HasPrefix(line, "@@"):
+			palette = "accent"
+		}
+		rows = append(rows, row{Text: terminalText(strings.ReplaceAll(line, "\t", "    ")), Palette: palette, Info: true, NoWrap: true})
+	}
+	return rows
+}
+
+// draftChanges counts the change lines the apply preview would list for
+// the draft: the firewall changes and the IPv6 switch. The preview's fixed
+// notes, such as the 60-second rollback, are not changes and do not count.
+func (u *ui) draftChanges() int {
+	if !u.loaded {
+		return 0
+	}
+	draft := u.draft
+	n := len(firewallChanges(u.view.Firewall, &draft))
+	if u.ipv6 != nil {
+		n++
+	}
+	return n
+}
+
+// without removes one entry. Removing the last one leaves the list as it was
+// loaded, so undoing an edit leaves no difference to the live settings.
+func without[T any](list []T, i int) []T {
+	list = slices.Delete(list, i, i+1)
+	if len(list) == 0 {
+		return nil
+	}
+	return list
+}
+
+// Path and frame
+
+func (u *ui) path() string {
+	parts := []string{tabs[u.tab]}
+	for _, l := range u.levels {
+		name := ""
+		switch l.kind {
+		case "port", "nic":
+			name = l.key
+		case "ssh":
+			name = sshSettingNames[l.key]
+		case "open-port":
+			name = "open port"
+			if l.index < len(u.draft.Ports) {
+				name = u.draft.Ports[l.index].String()
+			}
+		case "forward-item":
+			name = "forward"
+			if l.index < len(u.draft.Forwards) {
+				name = u.draft.Forwards[l.index].Listen.String()
+			}
+		case "history":
+			name = l.key
+			for _, h := range u.view.History {
+				if h.ID == l.key && l.key != "original" {
+					name = h.Time.Local().Format("2006-01-02 15:04")
+				}
+			}
+		case "nat":
+			name = "NAT"
+		case "nat-pick":
+			name = "inside card"
+			if l.key == "wan" {
+				name = "outside card"
+			}
+		case "edit":
+			name = "Edit"
+		case "history-diff", "diff":
+			name = "Diff"
+		case "help":
+			name = "Keys"
+		default:
+			name = strings.ToUpper(l.kind[:1]) + l.kind[1:]
+		}
+		parts = append(parts, name)
+	}
+	return strings.Join(parts, " › ")
 }
 
 func (u *ui) View() tea.View {
-	status := sshSessionText(u.login, u.sshErr)
-	if u.view.Pending != nil {
-		status = fmt.Sprintf("Apply pending · %ds left · C Confirm", remaining(u.view.Pending))
-	} else if u.view.Locked {
-		status = u.view.FirewallStatus
-	}
+	s := u.screen()
 	host := u.view.Host
 	if host == "" {
 		host = "nwall"
 	}
-	header := []string{color("accent", host) + "   " + color("dim", status), ""}
+	// The right side shows, most important first: unapplied changes, a
+	// pending apply or lock, then the session. The session gives way first.
+	var right []string
+	if n := u.draftChanges(); n > 0 {
+		word := "changes"
+		if n == 1 {
+			word = "change"
+		}
+		right = append(right, color("changes", fmt.Sprintf("%d %s", n, word)))
+	}
+	if u.view.Pending != nil {
+		right = append(right, color("warn", fmt.Sprintf("Apply pending · %d s left", remaining(u.view.Pending))))
+	} else if u.view.Locked {
+		right = append(right, color("block", "Locked until nwall init or reboot"))
+	}
+	session := color("dim", sshSessionText(u.login, u.sshErr))
+	left := color("accent", host) + color("dim", "  ·  ") + color("text", u.path())
+	status := strings.Join(append(slices.Clone(right), session), color("dim", "  ·  "))
+	if ansi.StringWidth(left)+ansi.StringWidth(status)+3 > u.width {
+		status = strings.Join(right, color("dim", "  ·  "))
+	}
+	if ansi.StringWidth(left)+ansi.StringWidth(status)+3 > u.width {
+		left = ansi.Truncate(left, max(1, u.width-ansi.StringWidth(status)-3), "…")
+	}
+	gap := max(2, u.width-ansi.StringWidth(left)-ansi.StringWidth(status)-1)
+	topBar := left + strings.Repeat(" ", gap) + status
+	tabLine := ""
 	for i, name := range tabs {
-		if i == u.tab {
-			header[1] += color("selected", " "+name+" ")
-		} else {
-			header[1] += color("text", " "+name+" ")
+		switch {
+		case i == u.tab && u.tabFocus:
+			tabLine += color("selected", "›"+name+"‹")
+		case i == u.tab:
+			tabLine += color("selected", " "+name+" ")
+		default:
+			tabLine += color("dim", " "+name+" ")
 		}
 	}
-	header = append(header, "")
-	bottom := "← → Tabs · ↑ ↓ Select · Enter Action · Space Toggle · A Apply · O Open · L Lock · R Refresh · ? Keys · Q Quit"
-	var lines, detail []string
-	selected := u.selection
-	scrollFrom := 0
-	if u.mode != "" {
-		title, body, keys, scroll := u.modalView()
-		header[2] = color("accent", title)
-		lines, bottom, selected = body, keys, scroll
-		if u.mode != "lan" && u.mode != "wan" {
-			scrollFrom = min(scroll, max(0, len(lines)-1))
+	third := ""
+	if s.title != "" {
+		third = color("accent", s.title)
+	} else if s.header != nil {
+		third = u.renderRow(row{Cells: s.header, Palette: "dim"}, false)
+	}
+	header := []string{topBar, tabLine, third}
+	var detail []string
+	add := func(palette, text string) {
+		for _, line := range wrapText(text, u.width) {
+			detail = append(detail, color(palette, line))
 		}
-	} else if u.loaded {
-		rows := u.rows()
-		for i, r := range rows {
-			palette := "text"
-			if r.ID == "listener" {
-				palette = listenerColor(u.view.Ports.Listeners[r.Index])
-			}
-			lines = append(lines, highlighted(r.Text, i == selected, palette))
-		}
-		switch u.tab {
-		case 0:
-			detail = append(detail, u.view.FirewallStatus+" · output accept")
-		case 1:
-			detail = append(detail, "IPv4 forwarding in the kernel · "+onOff(u.view.Forwarding))
-		case 2:
-			bottom = "← → Tabs · ↑ ↓ Select · Enter Details · R Refresh · ? Keys · Q Quit"
-			if selected < len(rows) && rows[selected].ID == "listener" {
-				detail = append(detail, listenerDetails(u.view.Ports.Listeners[rows[selected].Index])...)
-			}
-			detail = append(detail, "Host firewall view. Upstream reachability is unknown.")
-		case 6:
-			bottom = "← → Tabs · ↑ ↓ Select · Enter Restore preview · R Refresh · ? Keys · Q Quit"
-		case 3:
-			bottom = "← → Tabs · ↑ ↓ Rows · Enter Action · C Confirm · R Refresh · Q Quit"
-		case 4, 5:
-			bottom = "← → Tabs · R Refresh · ? Keys · Q Quit"
-		}
-	} else {
-		lines = []string{"Reading host state…"}
-		bottom = "R Refresh · Q Quit"
+	}
+	for _, note := range s.notes {
+		add("dim", note)
 	}
 	if u.busy {
-		detail = append(detail, "Working…")
+		add("dim", "Working…")
 	} else if u.err != "" {
 		for _, line := range strings.Split(u.err, "\n") {
-			detail = append(detail, color("warn", line))
+			add("warn", line)
 		}
 	} else if u.notice != "" {
-		detail = append(detail, color("dim", u.notice))
+		add("dim", u.notice)
 	}
-	footer := wrapKeys(bottom, max(9, u.width-2))
+	footer := wrapKeys(s.keys, max(9, u.width-2))
 	room := max(1, u.height-len(header)-len(detail)-len(footer)-1)
-	if u.mode == "" || u.mode == "lan" || u.mode == "wan" {
-		scrollFrom = max(0, min(selected-room/2, len(lines)-room))
+	scrollFrom := 0
+	if s.sel >= 0 {
+		scrollFrom = s.sel - room/2
+	} else {
+		scrollFrom = s.scroll
+		if l := u.top(); l != nil {
+			l.scroll = max(0, min(l.scroll, len(s.rows)-room))
+		}
 	}
-	output := append(header, lines[scrollFrom:min(len(lines), scrollFrom+room)]...)
+	scrollFrom = max(0, min(scrollFrom, len(s.rows)-room))
+	output := header
+	for i := scrollFrom; i < min(len(s.rows), scrollFrom+room); i++ {
+		output = append(output, u.renderRow(s.rows[i], i == s.sel))
+	}
 	for len(output) < u.height-len(detail)-len(footer)-1 {
 		output = append(output, "")
 	}
 	output = append(output, detail...)
 	for _, line := range footer {
-		output = append(output, color("bar", " "+line+" "))
+		line = " " + line + " "
+		output = append(output, color("bar", line+strings.Repeat(" ", max(0, u.width-ansi.StringWidth(line)))))
 	}
 	for i, line := range output {
-		output[i] = ansi.Truncate(line, max(1, u.width), "")
+		output[i] = ansi.Truncate(line, max(1, u.width), "…")
 	}
 	view := tea.NewView(strings.Join(output, "\n"))
 	view.AltScreen = true
 	return view
+}
+
+// renderRow lays the cells out in fixed columns. A selected row keeps the
+// colour of its verdict cells, so the word and the colour stay together.
+func (u *ui) renderRow(r row, selected bool) string {
+	if len(r.Cells) == 0 {
+		palette := r.Palette
+		if palette == "" {
+			palette = "text"
+		}
+		if r.Info && r.Text == "" {
+			return ""
+		}
+		return highlighted(r.Text, selected, palette)
+	}
+	marker := "  "
+	if selected {
+		marker = color("selected", "› ")
+	}
+	used, parts := 2, []string{}
+	for i, c := range r.Cells {
+		width := c.width
+		last := i == len(r.Cells)-1
+		if width == 0 || last && width > u.width-used {
+			width = max(1, u.width-used)
+		}
+		text := fit(c.text, width, c.right, last)
+		palette := c.palette
+		if palette == "" {
+			palette = r.Palette
+		}
+		if palette == "" {
+			palette = "text"
+		}
+		if selected && palette == "text" {
+			palette = "selected"
+		}
+		if palette != "raw" {
+			text = color(palette, text)
+		}
+		parts = append(parts, text)
+		used += width + 2
+	}
+	return marker + strings.Join(parts, "  ")
+}
+
+// fit truncates with … and pads to a fixed width, so a longer value never
+// shifts the next column.
+func fit(text string, width int, right, last bool) string {
+	text = ansi.Truncate(text, width, "…")
+	pad := width - ansi.StringWidth(text)
+	switch {
+	case pad <= 0, last && !right:
+		return text
+	case right:
+		return strings.Repeat(" ", pad) + text
+	}
+	return text + strings.Repeat(" ", pad)
 }
 
 func displayError(err error) string {
@@ -812,22 +1709,27 @@ func listenerColor(l listener) string {
 	}
 }
 
+// NeoSolarized, with a 256-colour fallback. Only the key bar sets a
+// background; everything else keeps the terminal's own.
 func color(name, value string) string {
 	type style struct {
-		rgb, fallback string
-		background    bool
+		rgb, fallback    string
+		background, bold bool
 	}
 	colors := map[string]style{
-		"text": {"131;148;150", "244", false}, "dim": {"88;110;117", "240", false},
-		"accent": {"38;139;210", "33", false}, "selected": {"42;161;152", "37", false},
-		"allow": {"133;153;0", "64", false}, "local": {"42;161;152", "37", false},
-		"block": {"220;50;47", "160", false}, "warn": {"203;75;22", "166", false},
-		"bar": {"7;54;66", "235", true},
+		"text": {"131;148;150", "244", false, false}, "dim": {"88;110;117", "240", false, false},
+		"accent": {"38;139;210", "33", false, false}, "selected": {"42;161;152", "37", false, false},
+		"allow": {"133;153;0", "64", false, false}, "local": {"42;161;152", "37", false, false},
+		"block": {"220;50;47", "160", false, false}, "warn": {"203;75;22", "166", false, false},
+		"bar": {"7;54;66", "235", true, false}, "changes": {"181;137;0", "136", false, true},
 	}
 	c := colors[name]
 	prefix := "38"
 	if c.background {
 		prefix = "48"
+	}
+	if c.bold {
+		prefix = "1;" + prefix
 	}
 	profile := os.Getenv("COLORTERM")
 	if os.Getenv("TMUX") == "" && (profile == "truecolor" || profile == "24bit") {

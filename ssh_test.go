@@ -225,9 +225,9 @@ func TestDuoSecretPasteIsMasked(t *testing.T) {
 	u.edit(row{ID: "duo-secret"}, "")
 	secret := strings.Repeat("S", 40)
 	u.Update(tea.PasteMsg{Content: secret + "\n"})
-	_, lines, _, _ := u.modalView()
-	if string(u.buffer) != secret || !strings.Contains(lines[0], strings.Repeat("•", 40)) ||
-		strings.Contains(lines[0], secret) {
+	line := u.screen().rows[0].Text
+	if string(u.buffer) != secret || !strings.Contains(line, strings.Repeat("•", 40)) ||
+		strings.Contains(line, secret) {
 		t.Fatal("Duo secret paste was not stored and masked")
 	}
 }

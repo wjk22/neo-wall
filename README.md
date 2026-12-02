@@ -16,7 +16,7 @@ The installer shows the deployment target and waits for confirmation. It copies 
 
 ## Apply and recover
 
-Use the arrow keys to navigate, Enter to edit or select, and Space to toggle. Apply shows a plain-language preview and opens the nftables diff with D. Changes are active for 60 seconds while they await confirmation. The saved boot files are updated on confirmation. A transient systemd timer restores the previous running rules and affected kernel settings if the session drops or confirmation expires.
+Every tab is a list. ↑ ↓ move, Enter or → opens the selected line, and Esc or ← goes back one level. ← in a list moves up to the tab bar, where ← → change tabs; Shift+← → or Tab and Shift+Tab switch tabs from anywhere. Enter changes a line; → only opens and Esc never changes anything. Space and the letter keys are shortcuts. The top bar shows where you are and, in bold, how many changes are not applied yet. Apply shows a plain-language preview with the nftables diff one more Enter away. Changes are active for 60 seconds while they await confirmation. The saved boot files are updated on confirmation. A transient systemd timer restores the previous running rules and affected kernel settings if the session drops or confirmation expires.
 
 When you start an apply over SSH, a change to the default inbound policy or SSH access requires a fresh authenticated connection from a non-loopback address. Open that connection after applying, then run `sudo nwall confirm`. This also applies inside tmux or screen when logind identifies the login session as remote. From the console or a Neo Remote shell you can confirm locally, and nwall reports that SSH was not tested.
 
