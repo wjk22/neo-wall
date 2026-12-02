@@ -16,6 +16,7 @@ type nicView struct {
 type snapshot struct {
 	Host, FirewallStatus string
 	Firewall             *firewall
+	Proxmox              *proxmoxView
 	PBS                  bool
 	IPv6, Forwarding     bool
 	Ports                portView

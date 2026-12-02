@@ -361,6 +361,6 @@ func (u *ui) unbanRow(r row) tea.Cmd {
 		if err := unban(jail, r.Key); err != nil {
 			return viewMsg{err: err}
 		}
-		return getView(false, "Unbanned "+terminalText(r.Key)+" in "+terminalText(jail)+".")()
+		return u.getView(false, "Unbanned "+terminalText(r.Key)+" in "+terminalText(jail)+".")()
 	}
 }

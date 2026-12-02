@@ -56,6 +56,13 @@ func dispatch(args []string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("run nwall with sudo")
 	}
+	platform, err := checkPlatform()
+	if err != nil {
+		return err
+	}
+	if platform.PVEVersion != "" {
+		return dispatchProxmox(platform, args)
+	}
 	if len(args) == 1 {
 		switch args[0] {
 		case "__duo-verified":
@@ -64,9 +71,6 @@ func dispatch(args []string) error {
 			return rollbackSSHAtBoot()
 		}
 	}
-	if err := checkPlatform(); err != nil {
-		return err
-	}
 	if len(args) == 2 && args[0] == "__rollback" {
 		return rollback(args[1])
 	}
@@ -74,7 +78,7 @@ func dispatch(args []string) error {
 		if len(args) != 1 {
 			return errors.New("usage: nwall install")
 		}
-		return install()
+		return install(true)
 	}
 	login, sshErr := activeLogin()
 	if len(args) == 0 {
@@ -86,7 +90,12 @@ func dispatch(args []string) error {
 		return sshErr
 	}
 	switch command {
-	case "status", "flush", "init", "lock", "confirm":
+	case "status":
+		if len(parameters) != 0 {
+			return errors.New("usage: nwall status")
+		}
+		return status(login, sshErr)
+	case "flush", "init", "lock", "confirm":
 		if len(parameters) != 0 {
 			return fmt.Errorf("usage: nwall %s", command)
 		}
@@ -110,8 +119,6 @@ func allowsUncertainSSH(command string) bool {
 func runCommand(command string, admin *sshSession) error {
 	var err error
 	switch command {
-	case "status":
-		return status()
 	case "confirm":
 		var notice string
 		notice, err = confirmApply(admin)
@@ -150,12 +157,14 @@ func sshSessionText(login loginSession, err error) string {
 	}
 }
 
-func status() error {
+func status(login loginSession, sshErr error) error {
 	view, err := inspect()
 	if err != nil {
 		return err
 	}
+	fmt.Println(view.System.Debian)
 	fmt.Println(view.Host)
+	fmt.Println(sshSessionText(login, sshErr))
 	fmt.Println(view.FirewallStatus)
 	fmt.Printf("IPv6 in the kernel: %s\n", onOff(view.IPv6))
 	fmt.Printf("IPv4 forwarding in the kernel: %s\n", onOff(view.Forwarding))
@@ -304,13 +313,15 @@ func answer(r *bufio.Reader) (string, error) {
 	return strings.ToLower(strings.TrimSpace(value)), err
 }
 
-func install() error {
+func install(needsNFT bool) error {
 	if !term.IsTerminal(os.Stdin.Fd()) {
 		return errors.New("nwall install needs an interactive terminal")
 	}
 	const target = "/usr/local/bin/nwall"
-	if _, err := run(nil, "nft", "--version"); err != nil {
-		return errors.New("install Debian's nftables package before deploying nwall")
+	if needsNFT {
+		if _, err := run(nil, "nft", "--version"); err != nil {
+			return errors.New("install Debian's nftables package before deploying nwall")
+		}
 	}
 	binary, err := os.ReadFile("/proc/self/exe")
 	if err != nil {

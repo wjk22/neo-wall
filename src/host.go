@@ -24,10 +24,14 @@ const (
 	dockerRouterDoc = "https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-on-a-router"
 )
 
-func checkPlatform() error {
+type hostPlatform struct {
+	PVEVersion string
+}
+
+func checkPlatform() (hostPlatform, error) {
 	release, err := os.ReadFile("/etc/os-release")
 	if err != nil {
-		return err
+		return hostPlatform{}, err
 	}
 	debian := false
 	for _, line := range strings.Split(string(release), "\n") {
@@ -36,15 +40,30 @@ func checkPlatform() error {
 		}
 	}
 	if !debian {
-		return errors.New("nwall supports Debian only")
+		return hostPlatform{}, errors.New("nwall supports Debian only")
 	}
-	if _, err := os.Stat("/usr/sbin/pve-firewall"); err == nil {
-		return errors.New("nwall does not run on Proxmox hosts with pve-firewall")
+	// With no package argument, missing pve-manager is ordinary output.
+	// An unreadable package database must not select Debian mode.
+	data, err := run(nil, "dpkg-query", "-W", "-f=${binary:Package}\t${db:Status-Status}\t${Version}\n")
+	if err != nil {
+		return hostPlatform{}, fmt.Errorf("cannot determine nwall mode: %w", err)
 	}
-	if packageInstalled("pve-firewall") {
-		return errors.New("nwall does not run on Proxmox hosts with pve-firewall")
+	return hostPlatform{PVEVersion: pvePackageVersion(string(data))}, nil
+}
+
+func pvePackageVersion(packages string) string {
+	for _, line := range strings.Split(packages, "\n") {
+		name, details, _ := strings.Cut(line, "\t")
+		name, _, _ = strings.Cut(name, ":")
+		status, version, _ := strings.Cut(details, "\t")
+		if name == "pve-manager" && status == "installed" {
+			if version == "" {
+				return "unknown"
+			}
+			return version
+		}
 	}
-	return nil
+	return ""
 }
 
 func packageInstalled(name string) bool {
