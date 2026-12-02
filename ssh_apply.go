@@ -151,16 +151,17 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 			if err != nil {
 				return p, err
 			}
-			rootPolicy := firstSSHValue(root, "permitrootlogin")
-			if rootPolicy == "forced-commands-only" {
+			switch firstSSHValue(root, "permitrootlogin") {
+			case "forced-commands-only":
 				return p, errors.New("Duo setup requires an explicit root login policy for forced-command keys")
-			}
-			hasRootKey, err := rootKeyOrSudo()
-			if err != nil {
-				return p, err
-			}
-			settings.DuoRoot = rootPolicy != "no" && hasRootKey
-			if rootPolicy != "no" {
+			case "no":
+				settings.DuoRoot = false
+			default:
+				hasRootKey, err := rootKeyOrSudo()
+				if err != nil {
+					return p, err
+				}
+				settings.DuoRoot = hasRootKey
 				rootKeys := true
 				settings.RootKeys = &rootKeys
 			}

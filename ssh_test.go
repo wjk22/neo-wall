@@ -82,8 +82,8 @@ func testRootSSHChangesInNamespace(t *testing.T) {
 	creds := duoCredentials{strings.Repeat("K", 20), strings.Repeat("S", 40), "api-12345678.duosecurity.com"}
 	keysOnly := true
 	for _, tt := range []struct {
-		name, policy, uid, user string
-		withKey, allowed        bool
+		name, policy, uid, user   string
+		withKey, allowed, duoOnly bool
 	}{
 		{name: "direct root without key", policy: "yes"},
 		{name: "already keys-only without key", policy: "prohibit-password"},
@@ -91,6 +91,7 @@ func testRootSSHChangesInNamespace(t *testing.T) {
 		{name: "mismatched sudo identity without key", policy: "yes", uid: "1001", user: "someone-else"},
 		{name: "non-root sudo without key", policy: "yes", uid: "1001", user: "operator", allowed: true},
 		{name: "direct root with key", policy: "yes", withKey: true, allowed: true},
+		{name: "already disabled without key or sudo", policy: "no", duoOnly: true},
 		{name: "already disabled with key", policy: "no", withKey: true, allowed: true},
 		{name: "already disabled with sudo", policy: "no", uid: "1001", user: "operator", allowed: true},
 	} {
@@ -124,7 +125,7 @@ func testRootSSHChangesInNamespace(t *testing.T) {
 						t.Fatal(err)
 					}
 					_, err := newSSHPlan(action.request, loginSession{})
-					if !tt.allowed {
+					if !tt.allowed && !(tt.duoOnly && action.request.Duo != nil) {
 						const message = "root needs a key in authorized_keys or a non-root admin running nwall via sudo"
 						if err == nil || err.Error() != message {
 							t.Fatalf("plan error = %v, want %q", err, message)
