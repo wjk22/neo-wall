@@ -212,7 +212,16 @@ func planCommand(command string, args []string, login loginSession) error {
 				return nil
 			}
 		}
-		f.Ports = append(f.Ports, p)
+		i := slices.IndexFunc(f.Relay, func(r relayRule) bool { return r.service() == p })
+		if i >= 0 {
+			if f.Relay[i].Enabled {
+				fmt.Printf("%s is already listed in the saved open ports.\n", p)
+				return nil
+			}
+			f.Relay[i].Enabled = true
+		} else {
+			f.Ports = append(f.Ports, p)
+		}
 		summary = "Open " + p.String()
 	case "nat":
 		if len(args) != 2 {

@@ -39,6 +39,8 @@ type firewall struct {
 	Ports           []port
 	Forwards        []portForward
 	NAT             natPair
+	Relay           []relayRule     `json:",omitempty"`
+	DockerBlocks    []dockerBinding `json:",omitempty"`
 }
 
 func defaults(sshPort uint16) firewall {
@@ -85,6 +87,25 @@ func (f firewall) validate() error {
 			return fmt.Errorf("invalid or duplicate open port %s", p)
 		}
 		seen[p] = true
+	}
+	kinds := make(map[string]bool)
+	for _, rule := range f.Relay {
+		p := rule.service()
+		if !slices.Contains([]string{relayPublic, relayAdmin, relayHTTP, relayHTTPS}, rule.Kind) ||
+			kinds[rule.Kind] || !validPort(p) || seen[p] || f.SSH && p.Number == f.SSHPort {
+			return fmt.Errorf("%s conflicts with another firewall entry on %s", rule.name(), p)
+		}
+		seen[p], kinds[rule.Kind] = true, true
+	}
+	bindings := make(map[dockerBinding]bool)
+	for _, binding := range f.DockerBlocks {
+		if !binding.Host.Addr().IsUnspecified() || !validPort(binding.service()) || bindings[binding] {
+			return fmt.Errorf("invalid or duplicate Docker block %s", binding)
+		}
+		if f.SSH && binding.service() == (port{"tcp", f.SSHPort}) {
+			return fmt.Errorf("Docker block %s conflicts with the configured SSH allowance", binding)
+		}
+		bindings[binding] = true
 	}
 	if len(f.Forwards) > 0 && !f.natEnabled() {
 		return errors.New("enable NAT before adding port forwards")
@@ -173,6 +194,11 @@ func (f firewall) render(peer *sshSession, additionalSSHPorts ...uint16) string 
 	if peer != nil {
 		fmt.Fprintf(&b, "\t\t%s accept comment \"nwall current SSH session\"\n", peer.inputMatch())
 	}
+	for _, r := range f.Relay {
+		if !r.Enabled {
+			fmt.Fprintf(&b, "\t\ttcp dport %d jump drop_port comment \"nwall close %s\"\n", r.Number, r.service())
+		}
+	}
 	b.WriteString("\t\tct direction original ct state established,related jump accept_port\n")
 	b.WriteString("\t\tct state established,related accept\n")
 	b.WriteString("\t\tudp sport 67 udp dport 68 accept\n")
@@ -197,8 +223,28 @@ func (f firewall) render(peer *sshSession, additionalSSHPorts ...uint16) string 
 	for _, p := range f.Ports {
 		fmt.Fprintf(&b, "\t\t%s dport %d jump accept_port comment \"nwall open %s\"\n", p.Protocol, p.Number, p)
 	}
+	for _, r := range f.Relay {
+		if r.Enabled {
+			fmt.Fprintf(&b, "\t\ttcp dport %d jump accept_port comment \"nwall open %s\"\n", r.Number, r.service())
+		}
+	}
 	fmt.Fprintf(&b, "\t\tjump %s_port\n\t}\n", policy)
 	b.WriteString("\tchain output { type filter hook output priority filter; policy accept; }\n")
+
+	if len(f.DockerBlocks) != 0 {
+		// Match the published host binding before Docker's DNAT. This hook
+		// also sees traffic handled by docker-proxy through the input hook.
+		b.WriteString("\tchain docker_ingress {\n\t\ttype filter hook prerouting priority dstnat - 5; policy accept;\n")
+		for _, binding := range f.DockerBlocks {
+			family := "ipv4"
+			if binding.Host.Addr().Is6() {
+				family = "ipv6"
+			}
+			fmt.Fprintf(&b, "\t\tiifname != \"lo\" meta nfproto %s fib daddr type local ct direction original %s dport %d counter drop comment %q\n",
+				family, binding.Protocol, binding.Host.Port(), dockerBlockComment+binding.String())
+		}
+		b.WriteString("\t}\n")
+	}
 
 	if f.natEnabled() {
 		fmt.Fprintf(&b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")

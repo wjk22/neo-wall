@@ -18,6 +18,7 @@ type snapshot struct {
 	Firewall             *firewall
 	IPv6, Forwarding     bool
 	Ports                portView
+	Docker               dockerView
 	SSH                  sshView
 	Fail2ban             fail2banView
 	Networks             []nicView
@@ -69,7 +70,8 @@ func inspect() (snapshot, error) {
 	if v.Locked {
 		v.FirewallStatus = "Firewall locked until init or reboot"
 	}
-	v.Ports, err = inspectPorts(items)
+	v.Docker = inspectDocker(items)
+	v.Ports, err = inspectPorts(items, &v.Docker)
 	if err != nil {
 		return v, err
 	}

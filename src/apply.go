@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -318,8 +319,27 @@ func firewallChanges(old, next *firewall) []string {
 		}
 		lines = append(lines, line)
 	}
-	if old == nil || !reflect.DeepEqual(old.Ports, next.Ports) {
+	if old == nil && (len(next.Ports) > 0 || len(next.Relay) == 0) ||
+		old != nil && !reflect.DeepEqual(old.Ports, next.Ports) {
 		lines = append(lines, "Open ports: "+portsText(next.Ports))
+	}
+	var oldRelay []relayRule
+	var oldBlocks []dockerBinding
+	if old != nil {
+		oldRelay, oldBlocks = old.Relay, old.DockerBlocks
+	}
+	if !slices.Equal(oldRelay, next.Relay) {
+		lines = append(lines, relayChange(oldRelay, next.Relay))
+	}
+	for _, block := range next.DockerBlocks {
+		if !slices.Contains(oldBlocks, block) {
+			lines = append(lines, "Block outside connections to Docker binding "+block.String())
+		}
+	}
+	for _, block := range oldBlocks {
+		if !slices.Contains(next.DockerBlocks, block) {
+			lines = append(lines, "Remove the outside block on Docker binding "+block.String())
+		}
 	}
 	if old == nil || !reflect.DeepEqual(old.Forwards, next.Forwards) {
 		lines = append(lines, "Port forwards: "+forwardsText(next.Forwards))

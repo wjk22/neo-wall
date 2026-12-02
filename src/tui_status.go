@@ -127,14 +127,20 @@ func (u *ui) statusRows() []row {
 	fail2ban, fail2banPalette := v.Fail2ban.status()
 	add("Neighbours", "fail2ban", fail2ban, fail2banPalette, tabFail2ban)
 	docker, palette := "not found", "dim"
-	if v.Ports.Docker != "" {
+	if v.Docker.Error != "" {
+		docker, palette = v.Docker.Error, "warn"
+	} else if v.Docker.Present {
 		published := 0
 		for _, g := range groupPorts(v.Ports.Listeners) {
 			if slices.ContainsFunc(g.listeners, func(l listener) bool { return l.Published }) {
 				published++
 			}
 		}
-		docker, palette = fmt.Sprintf("%s · %d published ports", v.Ports.Docker, published), ""
+		mode := v.Docker.Mode
+		if mode == "" {
+			mode = "firewall mode undetected"
+		}
+		docker, palette = fmt.Sprintf("%s · %d published ports", mode, published), ""
 	}
 	add("Neighbours", "Docker", docker, palette, tabDocker)
 	return rows
@@ -161,6 +167,11 @@ func (u *ui) runningProtection() (string, string, string, string) {
 	if f := v.Firewall; f != nil {
 		for _, p := range f.Ports {
 			saved = append(saved, p.String())
+		}
+		for _, r := range f.Relay {
+			if r.Enabled {
+				saved = append(saved, r.service().String())
+			}
 		}
 		savedNAT = f.NAT
 	}

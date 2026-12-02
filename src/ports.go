@@ -31,22 +31,6 @@ type portView struct {
 	Error     string
 }
 
-type dockerPort struct {
-	IP         string
-	PublicPort uint16
-	Type       string
-}
-
-type dockerContainer struct {
-	Names []string
-	Ports []dockerPort
-}
-
-type dockerNetwork struct {
-	Name, Driver string
-	IPAM         struct{ Config []struct{ Subnet string } }
-}
-
 func dockerMode(rules []nftItem) string {
 	for _, item := range rules {
 		if item.Table != nil && item.Table.Name == "docker-bridges" {
@@ -95,20 +79,6 @@ func dockerGet(client *http.Client, path string, value any) error {
 		return fmt.Errorf("Docker %s responded with %s", path, resp.Status)
 	}
 	return json.NewDecoder(resp.Body).Decode(value)
-}
-
-func dockerInfo() ([]dockerContainer, []dockerNetwork, error) {
-	client, err := dockerClient()
-	if err != nil || client == nil {
-		return nil, nil, err
-	}
-	var containers []dockerContainer
-	var networks []dockerNetwork
-	if err := dockerGet(client, "/containers/json", &containers); err != nil {
-		return nil, nil, err
-	}
-	err = dockerGet(client, "/networks", &networks)
-	return containers, networks, err
 }
 
 func dockerPublishedPorts(rules []nftItem) ([]dockerContainer, error) {
@@ -181,29 +151,22 @@ func terminalText(s string) string {
 	}, s)
 }
 
-func inspectPorts(rules []nftItem) (portView, error) {
+func inspectPorts(rules []nftItem, docker *dockerView) (portView, error) {
 	view := portView{Docker: dockerMode(rules)}
 	sockets, owners, err := scanListeners()
 	if err != nil {
 		return view, err
 	}
-	containers, networks, dockerErr := dockerInfo()
-	if dockerErr != nil {
-		view.Error = "Docker socket: " + terminalText(dockerErr.Error())
-	}
-	for _, c := range containers {
-		name := "Docker container"
-		if len(c.Names) != 0 {
-			name = terminalText(strings.TrimPrefix(c.Names[0], "/"))
-		}
-		for _, x := range c.Ports {
-			addr, err := netip.ParseAddr(x.IP)
-			p := port{x.Type, x.PublicPort}
-			if err != nil || !validPort(p) {
-				continue
+	view.Error = docker.Error
+	proxied := make(map[dockerBinding]bool)
+	for _, c := range docker.Containers {
+		for _, x := range c.published() {
+			view.Listeners = append(view.Listeners, listener{
+				Port: x.service(), Addr: x.Host.Addr(), Owner: c.name(), Published: true,
+			})
+			if x.Host.Addr().Is6() && !c.hasIPv6() {
+				proxied[x.dockerBinding] = true
 			}
-			l := listener{Port: p, Addr: addr.Unmap(), Owner: name, Published: true}
-			view.Listeners = append(view.Listeners, l)
 		}
 	}
 	for _, s := range sockets {
@@ -211,6 +174,13 @@ func inspectPorts(rules []nftItem) (portView, error) {
 		owner := ownerText(owners[s.Inode])
 		if strings.Contains(owner, "docker-proxy (") &&
 			slices.ContainsFunc(view.Listeners, func(l listener) bool { return l.Port == p && l.Addr == s.Local.Addr() }) {
+			b := dockerBinding{s.Local, s.Protocol}
+			if proxied[b] {
+				if docker.ProxyAccess == nil {
+					docker.ProxyAccess = make(map[dockerBinding]string)
+				}
+				docker.ProxyAccess[b] = ""
+			}
 			continue
 		}
 		view.Listeners = append(view.Listeners, listener{Port: p, Addr: s.Local.Addr(), Owner: owner})
@@ -230,8 +200,21 @@ func inspectPorts(rules []nftItem) (portView, error) {
 	for i, l := range view.Listeners {
 		l.Accepted, l.Dropped = accepted[l.Port], dropped[l.Port]
 		l.Access, l.Reason = access(l, policy)
+		if l.Published {
+			b := bindingFor(l)
+			if docker.Blocked[b] {
+				l.Access, l.Reason = "Blocked", "nwall blocks outside connections to this Docker binding."
+			} else if _, proxy := docker.ProxyAccess[b]; proxy {
+				// Docker uses an ordinary host socket for IPv6-to-IPv4 proxying.
+				host := l
+				host.Published = false
+				l.Access, l.Reason = access(host, policy)
+				docker.ProxyAccess[b] = l.Access
+			}
+		}
 		view.Listeners[i] = l
 	}
+	docker.hostListeners(sockets, policy)
 	slices.SortFunc(view.Listeners, func(a, b listener) int {
 		if a.Port.Number != b.Port.Number {
 			return int(a.Port.Number) - int(b.Port.Number)
@@ -241,18 +224,8 @@ func inspectPorts(rules []nftItem) (portView, error) {
 		}
 		return a.Addr.Compare(b.Addr)
 	})
-	for _, n := range networks {
-		subnets := []string{}
-		for _, x := range n.IPAM.Config {
-			if x.Subnet != "" {
-				subnets = append(subnets, terminalText(x.Subnet))
-			}
-		}
-		line := fmt.Sprintf("%s · %s", terminalText(n.Name), terminalText(n.Driver))
-		if len(subnets) != 0 {
-			line += " · " + strings.Join(subnets, ", ")
-		}
-		view.Networks = append(view.Networks, line)
+	for _, n := range docker.Networks {
+		view.Networks = append(view.Networks, n.summary())
 	}
 	slices.Sort(view.Networks)
 	return view, nil
@@ -515,8 +488,11 @@ func matches(m map[string]any, pkt packet) int {
 			}
 		}
 	}
-	if object(left["ct"])["key"] == "state" {
+	switch object(left["ct"])["key"] {
+	case "state":
 		value = "new"
+	case "direction":
+		value = "original"
 	}
 	if fib := object(left["fib"]); pkt.local && fib["result"] == "type" {
 		if flags, ok := fib["flags"].([]any); ok && len(flags) == 1 && flags[0] == "daddr" {

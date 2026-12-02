@@ -164,8 +164,13 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				u.draft = *live
 				u.draft.Ports = slices.Clone(u.draft.Ports)
 				u.draft.Forwards = slices.Clone(u.draft.Forwards)
+				u.draft.Relay = slices.Clone(u.draft.Relay)
+				u.draft.DockerBlocks = slices.Clone(u.draft.DockerBlocks)
 			} else {
 				u.draft = defaults(detectedSSHPort(u.login.ssh))
+			}
+			if u.view.Pending == nil {
+				u.draft.proposeRelay(u.view.Docker.Relay)
 			}
 			if priorPending && u.view.Pending == nil && msg.notice == "" {
 				u.notice = "Apply is no longer pending. Check History for its outcome."
@@ -375,6 +380,9 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	if lower == "u" && sel >= 0 && u.kind() == "fail2ban-jail" {
 		return u.unbanRow(s.rows[sel])
 	}
+	if key == "space" && sel >= 0 && slices.Contains([]string{"docker-toggle", "relay-toggle"}, s.rows[sel].ID) {
+		return u.levelAction(s.rows[sel], true)
+	}
 	if (key == "enter" || key == "right") && sel >= 0 {
 		return u.levelAction(s.rows[sel], key == "enter")
 	}
@@ -398,7 +406,8 @@ func (u *ui) openChanges() tea.Cmd {
 // and the read-only detail views.
 func (u *ui) browsing() bool {
 	switch u.kind() {
-	case "", "port", "nic", "ssh", "history", "history-diff", "fail2ban-jail", "fail2ban-ban":
+	case "", "port", "nic", "ssh", "history", "history-diff", "fail2ban-jail", "fail2ban-ban",
+		"docker-container", "docker-network", "docker-port", "relay-port":
 		return true
 	}
 	return false
@@ -513,6 +522,11 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 			u.toggleJail(r.Key)
 		}
 		return nil
+	case "docker-container", "docker-network", "docker-port":
+		if opens {
+			u.push(level{kind: r.ID, key: r.Key, index: r.Index, sel: -1})
+		}
+		return nil
 	case "fail2ban-setup":
 		if opens {
 			u.push(level{kind: "fail2ban-setup", sel: -1})
@@ -543,6 +557,12 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 		u.draft.SSH = !u.draft.SSH
 	case "ping":
 		u.draft.Ping = !u.draft.Ping
+	case "relay-port":
+		if opens {
+			u.push(level{kind: r.ID, key: r.Key, sel: -1})
+		} else {
+			u.toggleRelay(r.Key)
+		}
 	case "ssh-port":
 		if opens {
 			u.edit(r, fmt.Sprint(u.draft.SSHPort))
@@ -597,6 +617,22 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 // level but never changes anything; only Enter acts.
 func (u *ui) levelAction(r row, enter bool) tea.Cmd {
 	switch r.ID {
+	case "docker-port":
+		u.push(level{kind: r.ID, key: r.Key, index: r.Index, sel: -1})
+		return nil
+	case "docker-toggle":
+		if enter && u.view.Pending == nil {
+			u.toggleDockerBlock(r.Key)
+		}
+		return nil
+	case "relay-port":
+		u.push(level{kind: r.ID, key: r.Key, sel: -1})
+		return nil
+	case "relay-toggle":
+		if enter && u.view.Pending == nil {
+			u.toggleRelay(r.Key)
+		}
+		return nil
 	case "fail2ban-ban":
 		u.push(level{kind: "fail2ban-ban", key: r.Key, sel: -1})
 		return u.loadBanDetail(r.Key)
@@ -1003,6 +1039,8 @@ func (u *ui) listScreen() screen {
 		s.keys = "↑ ↓ Move · Enter Details · " + keysBrowse
 	case tabFail2ban:
 		s = u.fail2banList()
+	case tabDocker:
+		s = u.dockerList()
 	case tabHistory:
 		s.header = []cell{{text: "TIME", width: 19}, {text: "STATUS", width: 11}, {text: "USER", width: 10}, {text: "SUMMARY"}}
 		s.rows = append(u.historyRows(), u.pendingRows()...)
@@ -1047,6 +1085,16 @@ func (u *ui) firewallRows() []row {
 	}
 	for i, p := range d.Ports {
 		rows = append(rows, setting("port", "Open port", p.String(), changed(func(f firewall) bool { return slices.Contains(f.Ports, p) }), i))
+	}
+	for _, rule := range d.Relay {
+		label := "Open port · " + onOff(rule.Enabled)
+		if rule.Kind != relayPublic {
+			label = rule.service().String() + " · " + onOff(rule.Enabled)
+		}
+		r := setting("relay-port", label, rule.name(),
+			changed(func(f firewall) bool { return slices.Contains(f.Relay, rule) }), 0)
+		r.Key = rule.Kind
+		rows = append(rows, r)
 	}
 	rows = append(rows, action("port", "Add open port…", ""))
 	for i, f := range d.Forwards {
@@ -1280,6 +1328,14 @@ func (u *ui) levelScreen(l level) screen {
 	}
 	label := func(text string) cell { return cell{text: text, width: 12, palette: "dim"} }
 	switch l.kind {
+	case "docker-container":
+		return u.dockerContainerScreen(l.key, keysActions)
+	case "docker-network":
+		return u.dockerNetworkScreen(l.key, keysDetail)
+	case "docker-port":
+		return u.dockerPortScreen(l.key, keysActions)
+	case "relay-port":
+		return u.relayPortScreen(l.key, keysActions)
 	case "fail2ban-setup":
 		return u.fail2banSetupScreen(keysActions)
 	case "fail2ban-jail":
@@ -1648,6 +1704,23 @@ func (u *ui) path() string {
 			name = sshSettingNames[l.key]
 		case "fail2ban-setup":
 			name = "Setup"
+		case "docker-container":
+			if c := u.dockerContainer(l.key); c != nil {
+				name = c.name()
+			}
+		case "docker-network":
+			if n := u.dockerNetwork(l.key); n != nil {
+				name = terminalText(n.Name)
+			}
+		case "docker-port":
+			name = l.key
+			if _, value, ok := strings.Cut(l.key, " "); ok {
+				name = value
+			}
+		case "relay-port":
+			if r := u.draftRelay(l.key); r != nil {
+				name = r.name()
+			}
 		case "open-port":
 			name = "open port"
 			if l.index < len(u.draft.Ports) {
