@@ -107,6 +107,14 @@ type pvePlan struct {
 type pveTrial struct {
 	Expected pveFiles
 	Undo     []pveEdit
+	InFlight *pveInFlight `json:",omitempty"`
+}
+
+type pveInFlight struct {
+	Edit, Inverse pveEdit
+	Rollback      bool
+	Options       map[string]any
+	Rules         []map[string]any
 }
 
 type pveAPIState struct {
@@ -270,85 +278,179 @@ func (e pveEdit) project(state *pveAPIState, node string) ([]string, pveEdit, er
 		state.Rules[index] = off
 		return append(args, "--enable", "0"), undo, nil
 	case pveDeletePort:
-		if enabled {
-			return nil, undo, errors.New("the trial port rule is still enabled")
+		if enabled || index != 0 {
+			return nil, undo, errors.New("the trial port rule is not disabled at its creation position")
 		}
+		undo.RuleStep = pveCreatePort
 		state.Rules = slices.Delete(state.Rules, index, index+1)
 		return []string{"delete", path, "--digest", state.RuleDigest}, undo, nil
 	}
 	return nil, undo, errors.New("invalid Proxmox port operation")
 }
 
-// Proxmox can reformat the file when it serializes a change. Check the
-// untouched sections as content, and keep the exact returned file for the
-// next comparison. Options and rules are checked against the API projection.
-func pveOtherSections(file savedFile) []string {
-	var rows []string
-	var included bool
+type pveFileContent struct {
+	Other        []string
+	Options      int
+	Rules        int
+	HasExtraText bool
+}
+
+// Proxmox serializes the files from parsed configuration. Count the managed
+// rows as well as comparing their API values, so recovery does not claim
+// extra text that the API parser could have ignored.
+func pveContents(file savedFile) pveFileContent {
+	var content pveFileContent
+	section := ""
 	for _, line := range strings.Split(string(file.Data), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			content.HasExtraText = true
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			section, _, _ := strings.Cut(line, "#")
-			switch strings.ToLower(strings.TrimSpace(section)) {
+			name, _, comment := strings.Cut(line, "#")
+			section = strings.ToLower(strings.TrimSpace(name))
+			switch section {
 			case "[options]", "[rules]":
-				included = false
-			default:
-				included = true
+				content.HasExtraText = content.HasExtraText || comment
+				continue
 			}
 		}
-		if included {
-			rows = append(rows, line)
+		switch section {
+		case "[options]":
+			content.Options++
+			content.HasExtraText = content.HasExtraText || strings.Contains(line, "#")
+		case "[rules]":
+			content.Rules++
+		default:
+			content.Other = append(content.Other, line)
 		}
 	}
-	return rows
+	return content
 }
 
-// executePVE checks both files, supplies Proxmox's digest to the operation,
-// and only adopts a readback after verifying exactly the intended API delta.
-// In particular, create currently ignores --digest. A simultaneous GUI edit
-// may win during that request, in which case recovery stops after readback.
-func executePVE(before pveFiles, edit pveEdit) (pveFiles, pveEdit, bool, error) {
-	var undo pveEdit
+func (p *pending) savePVETrial(trial pveTrial) error {
+	next := *p
+	next.PVE = &trial
+	if err := next.save(); err != nil {
+		return err
+	}
+	*p.PVE = trial
+	return nil
+}
+
+// resolve accepts the exact pre-write snapshot or the projected API state in
+// the edited scope. The other scope and the unmanaged sections must still match.
+func (t pveTrial) resolve(current pveFiles, readAPI func(pveScope, pveFiles) (pveAPIState, error)) (pveTrial, bool, error) {
+	step := t.InFlight
+	if reflect.DeepEqual(current, t.Expected) {
+		t.InFlight = nil
+		return t, false, nil
+	}
+	if step == nil || step.Edit.Scope != pveCluster && step.Edit.Scope != pveNode {
+		return t, false, errPVEChanged
+	}
+	scope := step.Edit.Scope
+	other := pveCluster + pveNode - scope
+	before, after := t.Expected.Files[scope], current.Files[scope]
+	content := pveContents(after)
+	if current.Node != t.Expected.Node || !reflect.DeepEqual(current.Files[other], t.Expected.Files[other]) ||
+		before.Present && after.Present && before.Mode != after.Mode ||
+		content.HasExtraText || content.Options != len(step.Options) || content.Rules != len(step.Rules) ||
+		after.Present != (content.Options+content.Rules+len(content.Other) > 0) ||
+		!slices.Equal(content.Other, pveContents(before).Other) {
+		return t, false, errPVEChanged
+	}
+	got, err := readAPI(scope, current)
+	if err != nil {
+		return t, false, err
+	}
+	if !reflect.DeepEqual(got.Options, step.Options) || !reflect.DeepEqual(got.Rules, step.Rules) {
+		return t, false, errPVEChanged
+	}
+	if step.Rollback {
+		if n := len(t.Undo); n == 0 || t.Undo[n-1] != step.Edit {
+			return t, false, errors.New("the in-flight Proxmox rollback does not match the undo record")
+		}
+		t.Undo = t.Undo[:len(t.Undo)-1]
+	} else {
+		t.Undo = append(slices.Clone(t.Undo), step.Inverse)
+	}
+	t.Expected, t.InFlight = current, nil
+	return t, true, nil
+}
+
+func (p *pending) reconcilePVE() (bool, error) {
+	if p.PVE.InFlight == nil {
+		return false, checkPVEState(p.PVE.Expected)
+	}
+	current, err := readPVEFiles()
+	if err != nil {
+		return false, err
+	}
+	next, applied, err := p.PVE.resolve(current, readPVEAPI)
+	if err != nil {
+		return false, err
+	}
+	return applied, p.savePVETrial(next)
+}
+
+// Persist the intent and inverse before issuing the mutation. The same
+// reconciliation handles command errors, process interruption and reboot.
+func (p *pending) executePVE(edit pveEdit, rollback bool) error {
+	before := p.PVE.Expected
+	if p.PVE.InFlight != nil {
+		return errors.New("a Proxmox firewall operation still needs recovery")
+	}
 	if edit.Scope != pveCluster && edit.Scope != pveNode {
-		return before, undo, false, errors.New("invalid Proxmox scope")
+		return errors.New("invalid Proxmox scope")
 	}
 	if err := checkPVEState(before); err != nil {
-		return before, undo, false, err
+		return err
 	}
 	state, err := readPVEAPI(edit.Scope, before)
 	if err != nil {
-		return before, undo, false, err
+		return err
 	}
 	proposed := state
 	proposed.Options, proposed.Rules = maps.Clone(state.Options), slices.Clone(state.Rules)
 	args, undo, err := edit.project(&proposed, before.Node)
-	if err != nil || args == nil {
-		return before, undo, false, err
+	if err != nil {
+		return err
 	}
+	next := *p.PVE
+	if args == nil {
+		if rollback {
+			next.Undo = next.Undo[:len(next.Undo)-1]
+			return p.savePVETrial(next)
+		}
+		return nil
+	}
+	next.InFlight = &pveInFlight{Edit: edit, Inverse: undo, Rollback: rollback, Options: proposed.Options, Rules: proposed.Rules}
+	if err := p.savePVETrial(next); err != nil {
+		return err
+	}
+	// Recheck after the disk write. Proxmox currently ignores create's digest.
+	if err := checkPVEState(before); err != nil {
+		next.InFlight = nil
+		return errors.Join(err, p.savePVETrial(next))
+	}
+
 	_, writeErr := run(nil, "pvesh", args...)
-	after, err := readPVEFiles()
+	applied, err := p.reconcilePVE()
 	if err != nil {
-		return before, undo, false, errors.Join(writeErr, err)
+		return errors.Join(writeErr, err)
 	}
-	if writeErr != nil && reflect.DeepEqual(before, after) {
-		return before, undo, false, writeErr
+	if !applied && writeErr == nil {
+		return errors.New("pvesh returned without applying the expected change")
 	}
-	other := pveCluster + pveNode - edit.Scope
-	if after.Node != before.Node || !reflect.DeepEqual(after.Files[other], before.Files[other]) ||
-		!slices.Equal(pveOtherSections(after.Files[edit.Scope]), pveOtherSections(before.Files[edit.Scope])) {
-		return before, undo, false, errPVEChanged
+	if applied && rollback {
+		return nil
 	}
-	got, err := readPVEAPI(edit.Scope, after)
-	if err != nil {
-		return before, undo, false, errors.Join(writeErr, err)
-	}
-	if !reflect.DeepEqual(got.Options, proposed.Options) || !reflect.DeepEqual(got.Rules, proposed.Rules) {
-		return before, undo, false, errPVEChanged
-	}
-	return after, undo, true, writeErr
+	return writeErr
 }
 
 func (p *plan) setPVE(edits []pveEdit, before pveFiles) {
@@ -363,30 +465,21 @@ func (p *plan) setPVE(edits []pveEdit, before pveFiles) {
 }
 
 func (p *pending) applyPVE(edits []pveEdit) error {
-	apply := func(edit pveEdit) error {
-		after, undo, changed, err := executePVE(p.PVE.Expected, edit)
-		if changed {
-			p.PVE.Expected = after
-			p.PVE.Undo = append(p.PVE.Undo, undo)
-			err = errors.Join(err, p.save())
-		}
-		return err
-	}
 	for _, edit := range edits {
 		switch {
 		case edit.Option != "":
-			if err := apply(edit); err != nil {
+			if err := p.executePVE(edit, false); err != nil {
 				return err
 			}
 		case edit.Remove:
 			edit.RuleStep = pveDisablePort
-			if err := apply(edit); err != nil {
+			if err := p.executePVE(edit, false); err != nil {
 				return err
 			}
 		default:
 			for _, step := range []pveRuleStep{pveCreatePort, pveMovePort, pveEnablePort} {
 				edit.RuleStep, edit.Position = step, pveLastPosition
-				if err := apply(edit); err != nil {
+				if err := p.executePVE(edit, false); err != nil {
 					return err
 				}
 			}
@@ -411,24 +504,18 @@ func (p *pending) rollbackPVE() (string, error) {
 		fmt.Println("Proxmox firewall changed outside nwall. Rollback stopped. See the expected and observed configurations in History.")
 		return "rollback stopped", nil
 	}
-	if err := checkPVEState(trial.Expected); err != nil {
+	if _, err := p.reconcilePVE(); err != nil {
 		if errors.Is(err, errPVEChanged) {
 			return stop()
 		}
 		return "", err
 	}
 	for len(trial.Undo) > 0 {
-		last := len(trial.Undo) - 1
-		after, _, changed, err := executePVE(trial.Expected, trial.Undo[last])
+		err := p.executePVE(trial.Undo[len(trial.Undo)-1], true)
 		if errors.Is(err, errPVEChanged) {
 			return stop()
 		}
-		if err != nil && !changed {
-			return "", err
-		}
-		trial.Expected = after
-		trial.Undo = trial.Undo[:last]
-		if err := p.save(); err != nil {
+		if err != nil {
 			return "", err
 		}
 	}

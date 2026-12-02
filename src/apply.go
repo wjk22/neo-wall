@@ -827,6 +827,9 @@ func confirmApply(admin *sshSession, pve bool) (string, error) {
 			}
 		}
 		if p.PVE != nil {
+			if p.PVE.InFlight != nil {
+				return errors.New("a Proxmox firewall operation still needs recovery")
+			}
 			if err := checkPVEState(p.PVE.Expected); err != nil {
 				return err
 			}

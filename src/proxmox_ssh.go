@@ -11,7 +11,7 @@ import (
 const (
 	pveSSHPortReason = "SSH port changes are unavailable. The cluster uses root SSH on port 22."
 	pveSSHRootReason = "PermitRootLogin no is unavailable. The cluster needs root SSH keys."
-	pveSSHDuoReason  = "Duo for root is unavailable. The cluster needs unattended root SSH."
+	pveSSHDuoReason  = "Duo is off on cluster nodes. The cluster needs unattended root SSH."
 )
 
 func configuredPVECluster() (bool, error) {

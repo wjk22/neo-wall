@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -108,6 +110,101 @@ func TestProxmoxProjectionUsesScopedDigestsAndRestoresRuleOrder(t *testing.T) {
 	if err != nil || !slices.Equal(args, []string{"delete", "/nodes/node-a/firewall/rules/0", "--digest", "rules-digest"}) ||
 		!reflect.DeepEqual(state.Rules, []map[string]any{first}) {
 		t.Fatalf("rule deletion: %v %v %v", args, state.Rules, err)
+	}
+}
+
+func TestProxmoxRecoversInterruptedMutation(t *testing.T) {
+	edit := pveEdit{Scope: pveCluster, Option: "policy_in", Value: "ACCEPT"}
+	undo := pveEdit{Scope: pveCluster, Option: "policy_in", Value: "DROP"}
+	rules := []map[string]any{pvePortRule(port{"tcp", 8007}, true)}
+	snapshot := func(policy string) pveFiles {
+		return pveFiles{Node: "node-a", Files: [2]savedFile{
+			{Present: true, Mode: 0640, Data: []byte("[OPTIONS]\nenable: 1\npolicy_in: " + policy +
+				"\n\n[RULES]\nIN ACCEPT -p tcp -dport 8007 # nwall open port\n")},
+		}}
+	}
+	old, changed := snapshot("DROP"), snapshot("ACCEPT")
+	for _, phase := range []struct {
+		name     string
+		rollback bool
+	}{{"apply", false}, {"rollback", true}} {
+		t.Run(phase.name, func(t *testing.T) {
+			trial := pveTrial{Expected: old, Undo: []pveEdit{}}
+			step := &pveInFlight{Edit: edit, Inverse: undo, Rollback: phase.rollback, Rules: rules,
+				Options: map[string]any{"policy_in": "ACCEPT", "enable": float64(1)}}
+			current := changed
+			wantUndo := []pveEdit{undo}
+			if phase.rollback {
+				trial.Expected, current = changed, old
+				trial.Undo = append(trial.Undo, undo)
+				step.Edit, step.Inverse = undo, edit
+				step.Options["policy_in"] = "DROP"
+				wantUndo = []pveEdit{}
+			}
+			trial.InFlight = step
+			path := filepath.Join(t.TempDir(), "pending.json")
+			if err := saveJSON(path, pending{PVE: &trial}); err != nil {
+				t.Fatal(err)
+			}
+			// PVE has committed the mutation. Load the pre-call record that
+			// remains when the process dies before it can record progress.
+			var recovered pending
+			if err := loadJSON(path, &recovered); err != nil {
+				t.Fatal(err)
+			}
+			next, applied, err := recovered.PVE.resolve(current, func(scope pveScope, files pveFiles) (pveAPIState, error) {
+				if scope != pveCluster || !reflect.DeepEqual(files, current) {
+					t.Fatal("recovery read the wrong scope or snapshot")
+				}
+				return pveAPIState{Options: step.Options, Rules: rules}, nil
+			})
+			if err != nil || !applied || next.InFlight != nil || !reflect.DeepEqual(next.Expected, current) ||
+				!slices.Equal(next.Undo, wantUndo) {
+				t.Fatalf("recovered %+v, applied %t, error %v", next, applied, err)
+			}
+			next, applied, err = recovered.PVE.resolve(trial.Expected, func(pveScope, pveFiles) (pveAPIState, error) {
+				t.Fatal("an unchanged file should not need an API read")
+				return pveAPIState{}, nil
+			})
+			if err != nil || applied || next.InFlight != nil || !slices.Equal(next.Undo, trial.Undo) {
+				t.Fatalf("unexecuted step %+v, applied %t, error %v", next, applied, err)
+			}
+		})
+	}
+}
+
+func TestProxmoxInterruptedMutationPreservesOtherEdits(t *testing.T) {
+	trial := pveTrial{Expected: pveFiles{Node: "node-a"},
+		InFlight: &pveInFlight{Edit: pveEdit{Scope: pveCluster, Option: "enable", Value: "1"},
+			Options: map[string]any{"enable": float64(1)}}}
+	for _, test := range []struct {
+		name        string
+		clusterFile string
+		nodeFile    string
+		options     map[string]any
+	}{
+		{"the other scope changed", "[OPTIONS]\nenable: 1\n", "[OPTIONS]\nenable: 0\n", trial.InFlight.Options},
+		{"an IP set was added", "[OPTIONS]\nenable: 1\n[IPSET management]\n192.0.2.0/24\n", "", trial.InFlight.Options},
+		{"unparsed rule text was added", "[OPTIONS]\nenable: 1\n[RULES]\nignored line\n", "", trial.InFlight.Options},
+		{"a file comment was added", "# keep this\n[OPTIONS]\nenable: 1\n", "", trial.InFlight.Options},
+		{"another option changed", "[OPTIONS]\nenable: 1\npolicy_in: ACCEPT\n", "", map[string]any{
+			"enable": float64(1), "policy_in": "ACCEPT",
+		}},
+		{"an option was replaced", "[OPTIONS]\nenable: 0\n", "", map[string]any{"enable": float64(0)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current := trial.Expected
+			current.Files[pveCluster] = savedFile{Present: true, Data: []byte(test.clusterFile)}
+			if test.nodeFile != "" {
+				current.Files[pveNode] = savedFile{Present: true, Data: []byte(test.nodeFile)}
+			}
+			next, applied, err := trial.resolve(current, func(pveScope, pveFiles) (pveAPIState, error) {
+				return pveAPIState{Options: test.options}, nil
+			})
+			if !errors.Is(err, errPVEChanged) || applied || !reflect.DeepEqual(next, trial) {
+				t.Fatalf("external edit accepted: %+v, applied %t, error %v", next, applied, err)
+			}
+		})
 	}
 }
 
