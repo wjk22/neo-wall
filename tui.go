@@ -1225,8 +1225,29 @@ func (u *ui) levelScreen(l level) screen {
 		if len(nic.Addresses) == 0 {
 			rows = append(rows, row{Info: true, Cells: []cell{label("Addresses"), {text: "none"}}})
 		}
+		rows = append(rows, row{Info: true})
+		for i, family := range []string{"IPv4", "IPv6"} {
+			name := ""
+			if i == 0 {
+				name = "Route"
+			}
+			found := false
+			for _, route := range nic.Routes {
+				if strings.HasPrefix(route, family+" ") {
+					rows = append(rows, row{Info: true, Cells: []cell{label(name), {text: route}}})
+					name, found = "", true
+				}
+			}
+			if !found {
+				rows = append(rows, row{Info: true, Cells: []cell{label(name), {text: family + " · no default route", palette: "dim"}}})
+			}
+		}
 		rows = append(rows, row{Info: true}, row{Info: true, Cells: []cell{label("NAT"), {text: u.natRole(nic.Name)}}})
-		return screen{rows: rows, keys: keysDetail}
+		var notes []string
+		if u.view.RouteError != "" {
+			notes = append(notes, u.view.RouteError)
+		}
+		return screen{rows: rows, keys: keysDetail, notes: notes}
 	case "nat":
 		value := func(name string, focused bool) string {
 			if name == "" {

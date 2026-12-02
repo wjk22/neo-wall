@@ -19,7 +19,8 @@ func testUI() *ui {
 		IPv6: true, Forwarding: true,
 		Networks: []nicView{
 			{Name: "lo", State: "up", Addresses: []string{"127.0.0.1/8"}},
-			{Name: "eth0", State: "up", Addresses: []string{"203.0.113.7/24", "fe80::1/64"}},
+			{Name: "eth0", State: "up", Addresses: []string{"203.0.113.7/24", "fe80::1/64"},
+				Routes: []string{"IPv4 · via 203.0.113.1 · DHCP · metric 200"}},
 			{Name: "lan0", State: "up", Addresses: []string{"192.168.50.1/24"}},
 			{Name: "wan1", State: "down"},
 		},
@@ -278,6 +279,29 @@ func TestPortDetailShowsEachFamily(t *testing.T) {
 	for _, want := range []string{"IPv4          allowed", "IPv6          blocked", "Verdict       mixed", "since last reload"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("port detail lacks %q", want)
+		}
+	}
+}
+
+func TestCardDetailShowsLabelsRoutesAndNAT(t *testing.T) {
+	u := testUI()
+	u.tab = tabNetwork
+	goTo(t, u, "eth0")
+	press(u, "enter")
+	text := ansi.Strip(u.View().Content)
+	for _, want := range []string{"203.0.113.7/24", "global", "fe80::1/64", "this link",
+		"Route         IPv4 · via 203.0.113.1 · DHCP", "IPv6 · no default route", "outside card of lan0 → eth0"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("card detail lacks %q", want)
+		}
+	}
+}
+
+func TestRouteOrigin(t *testing.T) {
+	for protocol, want := range map[string]string{"": "static", "boot": "static", "static": "static",
+		"dhcp": "DHCP", "ra": "router advertisement", "kernel": "kernel", "bird": "bird"} {
+		if got := routeOrigin(protocol); got != want {
+			t.Errorf("routeOrigin(%q) = %q, want %q", protocol, got, want)
 		}
 	}
 }

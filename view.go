@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -10,6 +12,7 @@ import (
 type nicView struct {
 	Name, State string
 	Addresses   []string
+	Routes      []string
 }
 
 type snapshot struct {
@@ -22,6 +25,7 @@ type snapshot struct {
 	History              []historyEntry
 	Pending              *pending
 	Locked               bool
+	RouteError           string
 }
 
 func inspect() (snapshot, error) {
@@ -88,12 +92,66 @@ func inspect() (snapshot, error) {
 		}
 		v.Networks = append(v.Networks, row)
 	}
+	routes, err := defaultRoutes()
+	if err != nil {
+		v.RouteError = "Routes could not be read: " + displayError(err)
+	}
+	for i := range v.Networks {
+		v.Networks[i].Routes = routes[v.Networks[i].Name]
+	}
 	v.History, err = historyList()
 	if err != nil {
 		return v, err
 	}
 	v.Pending, err = currentPending()
 	return v, err
+}
+
+// defaultRoutes lists each card's default routes as "IPv4 · via 192.0.2.1 · DHCP".
+// It only reads them; nwall does not change routes.
+func defaultRoutes() (map[string][]string, error) {
+	routes := map[string][]string{}
+	for _, family := range [][2]string{{"-4", "IPv4"}, {"-6", "IPv6"}} {
+		out, err := run(nil, "ip", "-j", family[0], "route", "show", "default")
+		if err != nil {
+			return routes, err
+		}
+		var found []struct {
+			Gateway, Dev, Protocol string
+			Metric                 int
+		}
+		if err := json.Unmarshal(out, &found); err != nil {
+			return routes, err
+		}
+		for _, r := range found {
+			via := "direct"
+			if r.Gateway != "" {
+				via = "via " + terminalText(r.Gateway)
+			}
+			line := fmt.Sprintf("%s · %s · %s", family[1], via, routeOrigin(r.Protocol))
+			if r.Metric != 0 {
+				line += fmt.Sprintf(" · metric %d", r.Metric)
+			}
+			routes[r.Dev] = append(routes[r.Dev], line)
+		}
+	}
+	return routes, nil
+}
+
+// routeOrigin names how a route was added. ip leaves the protocol out for
+// "boot", which ifupdown and manual configuration use.
+func routeOrigin(protocol string) string {
+	switch protocol {
+	case "", "boot", "static":
+		return "static"
+	case "dhcp":
+		return "DHCP"
+	case "ra":
+		return "router advertisement"
+	case "kernel":
+		return "kernel"
+	}
+	return terminalText(protocol)
 }
 
 var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
