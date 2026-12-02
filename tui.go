@@ -943,6 +943,9 @@ func (u *ui) listScreen() screen {
 func (u *ui) firewallRows() []row {
 	d, saved := u.draft, u.live()
 	changed := func(same func(firewall) bool) string {
+		if u.trying() {
+			return ""
+		}
 		if saved == nil {
 			return "not applied"
 		}
@@ -1000,7 +1003,7 @@ func (u *ui) networkRows() []row {
 	if u.draft.NAT != (natPair{}) {
 		nat = u.draft.NAT.LAN + " → " + u.draft.NAT.WAN
 	}
-	if u.live() == nil || u.draft.NAT != saved {
+	if !u.trying() && (u.live() == nil || u.draft.NAT != saved) {
 		state = "not applied"
 	}
 	ipv6, ipv6State := u.view.IPv6, ""
@@ -1498,19 +1501,32 @@ func diffRows(diff string) []row {
 // live is the firewall that runs now: the one a pending apply is trying,
 // otherwise the saved one. The boot file only changes on confirmation.
 func (u *ui) live() *firewall {
-	if p := u.view.Pending; p != nil && p.After[configPath].Present {
-		if _, f, _, err := splitConfig(p.After[configPath].Data); err == nil {
+	if u.trying() {
+		// A trial without the file, or a file without an nwall block, as when
+		// History restores the original, means no nwall rules.
+		after := u.view.Pending.After[configPath]
+		if !after.Present {
+			return nil
+		}
+		if _, f, _, err := splitConfig(after.Data); err == nil {
 			return f
 		}
 	}
 	return u.view.Firewall
 }
 
+// trying is true while an apply that changes the firewall waits for
+// confirmation. Edits are blocked then, so the draft has no changes of its own.
+func (u *ui) trying() bool {
+	p := u.view.Pending
+	return p != nil && !p.KeepFirewall
+}
+
 // draftChanges counts the change lines the apply preview would list for
 // the draft: the firewall changes and the IPv6 switch. The preview's fixed
 // notes, such as the 60-second rollback, are not changes and do not count.
 func (u *ui) draftChanges() int {
-	if !u.loaded {
+	if !u.loaded || u.trying() {
 		return 0
 	}
 	draft := u.draft

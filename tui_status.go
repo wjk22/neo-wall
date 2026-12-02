@@ -163,16 +163,14 @@ func (u *ui) runningProtection() (string, string, string, string) {
 		}
 		savedNAT = f.NAT
 	}
-	if p := v.Pending; p != nil && !p.KeepFirewall {
-		var ports []string
-		nat := natPair{}
-		if f := u.live(); f != nil {
-			for _, x := range f.Ports {
-				ports = append(ports, x.String())
-			}
-			nat = f.NAT
+	// During a pending apply Status shows the rules actually loaded, with a
+	// note; the boot file still holds the old configuration until confirmed.
+	if u.trying() {
+		ports, nat := "none running", "off"
+		if v.Running.Loaded {
+			ports, nat = portList(v.Running.Ports), natText(v.Running.NAT)
 		}
-		return portList(ports) + " · pending apply", "warn", natText(nat) + " · pending apply", "warn"
+		return ports + " · pending apply", "warn", nat + " · pending apply", "warn"
 	}
 	run := v.Running
 	if !run.Loaded {

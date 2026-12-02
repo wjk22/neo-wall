@@ -440,8 +440,38 @@ func TestStatusShowsRunningNotSaved(t *testing.T) {
 	next.Ports = append(next.Ports, port{"tcp", 8443})
 	block, _ := managed(&next)
 	u.view.Pending = &pending{Deadline: 1 << 62, After: files{configPath: {Present: true, Data: activeConfig(nil, block)}}}
-	if l := line(u, "Open ports"); !strings.Contains(l, "2 · 443/tcp, 8443/tcp · pending apply") {
-		t.Errorf("pending ports: %q", l)
+	u.view.Running = running{Loaded: true, Ports: []string{"443/tcp"}}
+	if l := line(u, "Open ports"); !strings.Contains(l, "1 · 443/tcp · pending apply") {
+		t.Errorf("pending ports must show the loaded rules: %q", l)
+	}
+}
+
+// Restoring the original from History: the trial has no nwall rules, either
+// because there was no nftables.conf or because it had no nwall block.
+func TestPendingRestoreOfOriginal(t *testing.T) {
+	for name, after := range map[string]savedFile{
+		"absent":   {},
+		"no block": {Present: true, Mode: 0644, Data: []byte("#!/usr/sbin/nft -f\nflush ruleset\n")},
+	} {
+		u := testUI()
+		v := u.view
+		v.Pending = &pending{Deadline: 1 << 62, After: files{configPath: after}}
+		v.Running = running{}
+		v.FirewallStatus = "nwall firewall inactive"
+		u.Update(viewMsg{view: v, reloadSettings: true})
+		text := ansi.Strip(u.View().Content)
+		top := strings.SplitN(text, "\n", 2)[0]
+		if u.live() != nil || u.draftChanges() != 0 || strings.Contains(top, "change") {
+			t.Errorf("%s: pending restore counts %d changes: %q", name, u.draftChanges(), top)
+		}
+		for _, want := range []string{"none running · pending apply", "off · pending apply"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: Status lacks %q", name, want)
+			}
+		}
+		if strings.Contains(text, "443/tcp") {
+			t.Errorf("%s: Status shows the old saved port as running", name)
+		}
 	}
 }
 

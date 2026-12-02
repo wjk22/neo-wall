@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -389,8 +390,15 @@ func routeLookup(dst netip.Addr) (int, error) {
 	for _, m := range msgs {
 		switch m.Header.Type {
 		case unix.NLMSG_ERROR:
-			if len(m.Data) >= 4 && int32(binary.NativeEndian.Uint32(m.Data[0:4])) != 0 {
-				return 0, nil // unreachable: no route
+			if len(m.Data) < 4 {
+				return 0, errors.New("short netlink error")
+			}
+			switch errno := syscall.Errno(-int32(binary.NativeEndian.Uint32(m.Data[0:4]))); errno {
+			case 0:
+			case unix.ENETUNREACH, unix.EHOSTUNREACH:
+				return 0, nil // the kernel has no route
+			default:
+				return 0, errno
 			}
 		case unix.RTM_NEWROUTE:
 			if len(m.Data) < unix.SizeofRtMsg {
@@ -403,7 +411,7 @@ func routeLookup(dst netip.Addr) (int, error) {
 			}
 		}
 	}
-	return 0, nil
+	return 0, errors.New("no route answer from the kernel")
 }
 
 // Running state
