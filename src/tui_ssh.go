@@ -436,7 +436,7 @@ func loadHistoryDetail(id string, entries []historyEntry) tea.Cmd {
 			original, err = originalFail2ban()
 			if original != nil {
 				for _, entry := range []*historyEntry{&prev, &next} {
-					if entry.Fail2ban == nil {
+					if entry.Fail2ban == nil && !entry.Files[fail2banPath].Present {
 						entry.Fail2ban = &original.Service
 						entry.Files[fail2banPath] = original.File
 					}

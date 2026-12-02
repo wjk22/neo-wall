@@ -17,6 +17,7 @@ import (
 const fail2banOriginalPath = statePath + "/fail2ban-original.json"
 const fail2banPreinstallNote = "The package stays installed, but fail2ban will be stopped and disabled."
 const fail2banRollbackNote = "If rolled back, the package stays installed, but fail2ban will be stopped and disabled."
+const fail2banRuntimeNote = "Rollback does not restore jails switched by hand at runtime."
 
 type fail2banRequest struct {
 	Setup bool
@@ -24,10 +25,11 @@ type fail2banRequest struct {
 }
 
 type fail2banChange struct {
-	Before, After fail2banService
-	Trial         savedFile
-	Expect        map[string]map[string]string
-	RestartSSHD   bool
+	Before, After  fail2banService
+	Trial          savedFile
+	Expect         map[string]map[string]string
+	RestartSSHD    bool
+	HistorySSHMove bool
 }
 
 type fail2banOriginal struct {
@@ -61,6 +63,10 @@ func (p *plan) setFail2ban(request fail2banRequest, login loginSession) error {
 	if err != nil {
 		return err
 	}
+	return p.planFail2ban(before, request, login, portMove)
+}
+
+func (p *plan) planFail2ban(before fail2banService, request fail2banRequest, login loginSession, portMove bool) error {
 	if !before.Installed && !request.Setup && len(request.Jails) > 0 {
 		return errors.New("fail2ban is no longer installed. Refresh and try again")
 	}
@@ -70,8 +76,9 @@ func (p *plan) setFail2ban(request fail2banRequest, login loginSession) error {
 	var notes []string
 	if p.Restore != nil {
 		target := p.Restore.Fail2ban
-		if target != nil {
-			afterFile = p.Restore.Files[fail2banPath]
+		archived := p.Restore.Files[fail2banPath]
+		if target != nil || archived.Present {
+			afterFile = archived
 		} else {
 			original, err := originalFail2ban()
 			if err != nil {
@@ -85,7 +92,6 @@ func (p *plan) setFail2ban(request fail2banRequest, login loginSession) error {
 			change.After = *target
 		}
 		if !change.After.Installed {
-			afterFile = savedFile{}
 			if before.Installed {
 				notes = append(notes, "Restore fail2ban to the state before installation. "+fail2banPreinstallNote)
 			}
@@ -94,6 +100,17 @@ func (p *plan) setFail2ban(request fail2banRequest, login loginSession) error {
 		}
 		change.Trial = afterFile
 		change.RestartSSHD = !bytes.Equal(beforeFile.Data, afterFile.Data)
+		if portMove && change.After.Installed && change.After.Running {
+			ports := p.SSH.Trial.Ports
+			trial, err := editFail2banFile(afterFile, map[string]map[string]string{"sshd": {"port": fail2banPorts(ports)}})
+			if err != nil {
+				return err
+			}
+			change.Trial = trial
+			change.HistorySSHMove = true
+			change.RestartSSHD = true
+			notes = append(notes, "If the restored sshd jail is enabled, verify coverage on "+sshPortsText(ports)+" during the trial.")
+		}
 	} else if before.Installed || request.Setup {
 		edits := make(map[string]map[string]string)
 		for jail, enabled := range request.Jails {
@@ -120,6 +137,7 @@ func (p *plan) setFail2ban(request fail2banRequest, login loginSession) error {
 			}
 		}
 		var ports []uint16
+		var err error
 		switch {
 		case portMove:
 			ports = p.SSH.After.Ports
@@ -174,7 +192,7 @@ func (p *plan) setFail2ban(request fail2banRequest, login loginSession) error {
 		notes = append(notes, "Restore fail2ban configuration and service state")
 	}
 	p.Fail2ban = &change
-	p.Changes = append(notes, p.Changes...)
+	p.Changes = append(append(notes, fail2banRuntimeNote), p.Changes...)
 	return nil
 }
 
@@ -327,6 +345,11 @@ func writeFail2banFile(file savedFile) error {
 	if err != nil || reflect.DeepEqual(current, file) {
 		return err
 	}
+	if file.Present {
+		if err := os.MkdirAll(filepath.Dir(fail2banPath), 0755); err != nil {
+			return err
+		}
+	}
 	return file.write(fail2banPath)
 }
 
@@ -368,14 +391,22 @@ func (p *pending) applyFail2banTrial() error {
 		expect["sshd"] = maps.Clone(expect["sshd"])
 		expect["sshd"]["port"] = fail2banPorts(p.SSH.Trial.Ports)
 	}
-	return p.applyFail2banFile(change.Trial, expect)
+	var ports []uint16
+	if change.HistorySSHMove {
+		ports = p.SSH.Trial.Ports
+	}
+	return p.applyFail2banFile(change.Trial, expect, ports)
 }
 
 func (p *pending) applyFail2banFinal() error {
-	return p.applyFail2banFile(p.After[fail2banPath], p.Fail2ban.Expect)
+	var ports []uint16
+	if p.Fail2ban.HistorySSHMove {
+		ports = p.SSH.After.Ports
+	}
+	return p.applyFail2banFile(p.After[fail2banPath], p.Fail2ban.Expect, ports)
 }
 
-func (p *pending) applyFail2banFile(file savedFile, expect map[string]map[string]string) error {
+func (p *pending) applyFail2banFile(file savedFile, expect map[string]map[string]string, ports []uint16) error {
 	change := p.Fail2ban
 	if change.After.Installed {
 		if err := writeFail2banFile(file); err != nil {
@@ -383,6 +414,15 @@ func (p *pending) applyFail2banFile(file savedFile, expect map[string]map[string
 		}
 		if err := checkFail2banConfig(expect); err != nil {
 			return err
+		}
+		if len(ports) > 0 {
+			var issue string
+			if err := fail2banRead(&issue, "ssh-ports", fail2banPorts(ports)); err != nil {
+				return err
+			}
+			if issue != "" {
+				return errors.New(issue)
+			}
 		}
 	}
 	p.Fail2banLoading = true
@@ -404,7 +444,7 @@ func (p *pending) rollbackFail2ban(atBoot bool) error {
 		if err := setFail2banService(before, atBoot); err != nil {
 			return err
 		}
-		return writeFail2banFile(savedFile{})
+		return writeFail2banFile(p.Before[fail2banPath])
 	}
 	if err := writeFail2banFile(p.Before[fail2banPath]); err != nil {
 		return err

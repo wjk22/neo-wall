@@ -10,6 +10,7 @@ import sqlite3
 import sys
 
 from fail2ban.client.configreader import ConfigReaderUnshared
+from fail2ban.client.configurator import Configurator
 from fail2ban.client.csocket import CSocket
 from fail2ban.server.mytime import MyTime
 from fail2ban.server.ticket import Ticket
@@ -148,6 +149,43 @@ def inspect(running):
     return output
 
 
+def ssh_port_issue(ports):
+    """Check the compiled action before a History SSH restore reloads the jail."""
+    config = Configurator()
+    config.readAll()
+    if not config.getOptions("sshd", ignoreWrong=False):
+        return "Could not read the restored sshd jail configuration."
+    config.convertToProtocol()
+    commands = config.getConfigStream()
+    if not any(cmd[:2] == ["add", "sshd"] for cmd in commands):
+        return ""  # A disabled historical jail stays disabled.
+
+    wanted = set(ports.split(","))
+    for cmd in commands:
+        if cmd[:3] != ["multi-set", "sshd", "action"]:
+            continue
+        if cmd[3] not in ("nftables", "nftables-multiport", "nftables-allports"):
+            continue
+        opts = dict(cmd[4])
+        start = opts.get("actionstart", "")
+        protocol = opts.get("protocol", "")
+        if "type filter hook input " not in start or "tcp" not in {p.strip() for p in protocol.split(",")}:
+            continue
+        source = "<addr_family> saddr @<addr_set>"
+        if fr"meta l4proto \{{ {protocol} \}} {source}" in start:
+            return ""
+        port = opts.get("port", "")
+        # Inspect the compiled rule too. A custom action can override the
+        # jail's port setting or use a fixed port in its command.
+        rule = fr"$proto dport \{{ $(echo '{port}' | sed s/:/-/g) \}} {source}"
+        values = {value.strip() for value in port.split(",")}
+        if "ssh" in values:
+            values.add("22")
+        if rule in start and wanted <= values:
+            return ""
+    return f"Could not verify that the restored sshd ban action covers TCP ports {ports}."
+
+
 def matches(jail, address, start):
     sock = client()
     try:
@@ -169,5 +207,7 @@ def matches(jail, address, start):
 
 if sys.argv[1] == "matches":
     print(json.dumps(matches(*sys.argv[2:])))
+elif sys.argv[1] == "ssh-ports":
+    print(json.dumps(ssh_port_issue(sys.argv[2])))
 else:
     print(json.dumps(inspect(sys.argv[1] == "live")))

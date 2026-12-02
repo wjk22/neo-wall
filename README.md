@@ -38,7 +38,7 @@ nwall installs the Duo Unix package from Cisco's signed Debian repository when n
 
 The fail2ban tab shows jails, their log sources and rules, and current bans. Open a jail to see which files set its options, then open a banned address to see its times and the log lines Fail2ban recorded for it. Space queues a jail toggle for the change preview. **u** unbans the selected address immediately.
 
-The installation option enables the sshd jail with the systemd journal and nftables. nwall uses `/etc/fail2ban/jail.d/nwall.local` for its settings and updates the jail's ports with SSH port moves. A rollback or History restore to the pre-install state stops and disables fail2ban and removes that file. The Debian package stays installed.
+The installation option enables the sshd jail with the systemd journal and nftables. nwall uses `/etc/fail2ban/jail.d/nwall.local` for its settings and updates the jail's ports with SSH port moves. A rollback or History restore restores the saved contents, permissions and presence of the drop-in. A return to the pre-install state also stops and disables fail2ban. The Debian package stays installed.
 
 ## Tests
 

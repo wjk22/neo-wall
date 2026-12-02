@@ -118,10 +118,12 @@ func (u *ui) fail2banJailState(j fail2banJail) (string, string) {
 	switch {
 	case j.Error != "":
 		return "?", "warn"
+	case u.view.Fail2ban.Service != nil && u.view.Fail2ban.Service.Running && !u.view.Fail2ban.RuntimeRead:
+		return "?", "warn"
 	case j.Active && !j.Enabled:
 		return "on !", "warn"
 	case j.Enabled && !j.Active:
-		return "on !", "warn"
+		return "off !", "warn"
 	case j.Enabled:
 		return "on", "allow"
 	default:
@@ -214,7 +216,9 @@ func (u *ui) fail2banJailScreen(name, keys string) screen {
 		return screen{rows: []row{{Text: "This jail is no longer available.", Info: true}}, keys: "Esc Back"}
 	}
 	status := "inactive"
-	if j.Active {
+	if v := u.view.Fail2ban; v.Service != nil && v.Service.Running && !v.RuntimeRead {
+		status = "state unknown"
+	} else if j.Active {
 		status = "running"
 	}
 	var rows []row
