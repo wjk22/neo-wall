@@ -81,6 +81,16 @@ type netState struct {
 	Links  []netLink
 	Routes []netRoute
 	Tables map[uint32]bool // tables a policy rule sends traffic to
+	// Out is the interface the kernel picks for a public destination, per
+	// family: 0 means no route, -1 that the lookup failed.
+	Out map[string]int
+}
+
+// Public destinations for the route lookup. The kernel only answers which
+// interface it would use; no packet is sent.
+var lookupTargets = map[string]netip.Addr{
+	"IPv4": netip.MustParseAddr("1.1.1.1"),
+	"IPv6": netip.MustParseAddr("2606:4700:4700::1111"),
 }
 
 type nlAttr struct {
@@ -110,7 +120,14 @@ func nlDump(request, family int) ([]syscall.NetlinkMessage, error) {
 }
 
 func readNetState() (netState, error) {
-	state := netState{Tables: map[uint32]bool{unix.RT_TABLE_MAIN: true}}
+	state := netState{Tables: map[uint32]bool{unix.RT_TABLE_MAIN: true}, Out: map[string]int{}}
+	for family, target := range lookupTargets {
+		out, err := routeLookup(target)
+		if err != nil {
+			out = -1
+		}
+		state.Out[family] = out
+	}
 	links, err := nlDump(unix.RTM_GETLINK, unix.AF_UNSPEC)
 	if err != nil {
 		return state, err
@@ -291,41 +308,141 @@ func vpnLink(l netLink) bool {
 	return l.Kind == "wireguard" || l.Kind == "tun" || l.Kind == "ppp" || l.PPP
 }
 
-// vpn says which tunnel interfaces are up and whether they carry all
-// traffic: a default route through them in a table that is in use, as
-// wg-quick sets up, or the two half routes OpenVPN uses.
-func (s netState) vpn() string {
-	var found []string
+// vpn names the tunnel interfaces that are up and, per family, whether
+// traffic to the internet goes through one of them. It asks the kernel's
+// own route lookup, so policy rules such as wg-quick's count as they act.
+func (s netState) vpn(ipv6 bool) string {
+	var names []string
+	tunnels := map[int]string{}
 	for _, l := range s.Links {
-		if !vpnLink(l) || !l.Up {
-			continue
+		if vpnLink(l) && l.Up {
+			names = append(names, l.Name)
+			tunnels[l.Index] = l.Name
 		}
-		halves := map[string]int{}
-		all := false
-		for _, r := range s.Routes {
-			if r.Index != l.Index || !s.Tables[r.Table] {
-				continue
-			}
-			switch r.DstLen {
-			case 0:
-				all = true
-			case 1:
-				halves[r.Family]++
-			}
-		}
-		for _, n := range halves {
-			all = all || n >= 2
-		}
-		scope := "split"
-		if all {
-			scope = "all traffic"
-		}
-		found = append(found, l.Name+" up · "+scope)
 	}
-	if len(found) == 0 {
+	if len(names) == 0 {
 		return "no VPN"
 	}
-	return strings.Join(found, ", ")
+	parts := []string{strings.Join(names, ", ") + " up"}
+	for _, family := range []string{"IPv4", "IPv6"} {
+		out, through := s.Out[family], "VPN"
+		if len(names) > 1 {
+			through = tunnels[out]
+		}
+		switch {
+		case family == "IPv6" && !ipv6:
+			parts = append(parts, "IPv6 off")
+		case out < 0:
+			parts = append(parts, family+" unknown")
+		case out == 0:
+			parts = append(parts, family+" no route")
+		case tunnels[out] != "":
+			parts = append(parts, family+" through "+through)
+		default:
+			parts = append(parts, family+" direct")
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+// routeLookup asks the kernel which interface it would use for dst, as
+// "ip route get" does. It returns 0 when there is no route.
+func routeLookup(dst netip.Addr) (int, error) {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(fd)
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 1}); err != nil {
+		return 0, err
+	}
+	family := byte(unix.AF_INET)
+	if dst.Is6() {
+		family = unix.AF_INET6
+	}
+	raw := dst.AsSlice()
+	attr := 4 + len(raw)
+	msg := make([]byte, unix.NLMSG_HDRLEN+unix.SizeofRtMsg+(attr+3)&^3)
+	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
+	binary.NativeEndian.PutUint16(msg[4:6], unix.RTM_GETROUTE)
+	binary.NativeEndian.PutUint16(msg[6:8], unix.NLM_F_REQUEST)
+	binary.NativeEndian.PutUint32(msg[8:12], 1)
+	rt := msg[unix.NLMSG_HDRLEN:]
+	rt[0], rt[1] = family, byte(len(raw)*8)
+	a := rt[unix.SizeofRtMsg:]
+	binary.NativeEndian.PutUint16(a[0:2], uint16(attr))
+	binary.NativeEndian.PutUint16(a[2:4], unix.RTA_DST)
+	copy(a[4:], raw)
+	if err := unix.Sendto(fd, msg, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 8192)
+	n, _, err := unix.Recvfrom(fd, buf, 0)
+	if err != nil {
+		return 0, err
+	}
+	msgs, err := syscall.ParseNetlinkMessage(buf[:n])
+	if err != nil {
+		return 0, err
+	}
+	for _, m := range msgs {
+		switch m.Header.Type {
+		case unix.NLMSG_ERROR:
+			if len(m.Data) >= 4 && int32(binary.NativeEndian.Uint32(m.Data[0:4])) != 0 {
+				return 0, nil // unreachable: no route
+			}
+		case unix.RTM_NEWROUTE:
+			if len(m.Data) < unix.SizeofRtMsg {
+				continue
+			}
+			for _, attr := range nlAttrs(m.Data[unix.SizeofRtMsg:]) {
+				if attr.kind == unix.RTA_OIF && len(attr.data) >= 4 {
+					return int(int32(binary.NativeEndian.Uint32(attr.data))), nil
+				}
+			}
+		}
+	}
+	return 0, nil
+}
+
+// Running state
+
+// running is what the loaded inet nwall table actually does, read from the
+// live ruleset: whether it is loaded, its open ports and its NAT.
+type running struct {
+	Loaded bool
+	Ports  []string
+	NAT    natPair
+}
+
+func readRunning(items []nftItem) running {
+	var r running
+	for _, item := range items {
+		if c := item.Chain; c != nil && c.Family == "inet" && c.Table == "nwall" && c.Name == "input" {
+			r.Loaded = true
+		}
+		rule := item.Rule
+		if rule == nil || rule.Family != "inet" || rule.Table != "nwall" {
+			continue
+		}
+		if p, ok := strings.CutPrefix(rule.Comment, "nwall open "); ok && rule.Chain == "input" {
+			r.Ports = append(r.Ports, p)
+		}
+		if rule.Chain == "postrouting" {
+			for _, expr := range rule.Expr {
+				m := object(expr["match"])
+				key, _ := object(object(m["left"])["meta"])["key"].(string)
+				value, _ := m["right"].(string)
+				switch key {
+				case "iifname":
+					r.NAT.LAN = value
+				case "oifname":
+					r.NAT.WAN = value
+				}
+			}
+		}
+	}
+	return r
 }
 
 // mainAddress is the address of the card that carries the default route:

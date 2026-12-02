@@ -156,8 +156,8 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.reloadSettings {
 			u.ipv6 = nil
-			if u.view.Firewall != nil {
-				u.draft = *u.view.Firewall
+			if live := u.live(); live != nil {
+				u.draft = *live
 				u.draft.Ports = slices.Clone(u.draft.Ports)
 				u.draft.Forwards = slices.Clone(u.draft.Forwards)
 			} else {
@@ -276,8 +276,13 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	u.err = ""
 	lower := strings.ToLower(key)
-	if lower == "q" {
+	switch {
+	case lower == "q":
 		return tea.Quit
+	case lower == "v":
+		return u.openChanges()
+	case lower == "a" && u.kind() == "preview":
+		return u.levelAction(row{ID: "apply-now"}, true)
 	}
 	if u.browsing() {
 		switch lower {
@@ -352,6 +357,19 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
+// openChanges opens the change preview from any tab and level, on top of
+// where you are, so Esc comes back there.
+func (u *ui) openChanges() tea.Cmd {
+	switch u.kind() {
+	case "preview":
+		return nil
+	case "diff":
+		u.pop()
+		return nil
+	}
+	return u.prepare("")
+}
+
 // browsing is true where the global letters work: the tab bar, the lists
 // and the read-only detail views.
 func (u *ui) browsing() bool {
@@ -412,10 +430,6 @@ func clampSel(rows []row, sel int) int {
 
 func (u *ui) listKey(key string, s screen) tea.Cmd {
 	switch key {
-	case "a":
-		if u.tab == tabFirewall || u.tab == tabNetwork {
-			return u.prepare("")
-		}
 	case "o":
 		if u.tab == tabFirewall && u.view.Pending == nil {
 			u.edit(row{ID: "port", Index: -1}, "")
@@ -813,7 +827,7 @@ func (u *ui) prepare(restore string) tea.Cmd {
 
 // Lists
 
-const keysBrowse = "← Tab bar · Shift ← → Switch tab · R Refresh · ? Keys · Q Quit"
+const keysBrowse = "← Tab bar · Shift ← → Switch tab · r refresh · ? keys · q quit"
 
 func (u *ui) screen() screen {
 	if l := u.top(); l != nil {
@@ -831,14 +845,14 @@ func (u *ui) screen() screen {
 		return s
 	}
 	if !u.loaded {
-		return screen{rows: []row{{Text: "Reading host state…", Info: true}}, sel: -1, keys: "R Refresh · Q Quit"}
+		return screen{rows: []row{{Text: "Reading host state…", Info: true}}, sel: -1, keys: "r refresh · q quit"}
 	}
 	s := u.listScreen()
 	s.rows = u.wrapRows(s.rows)
 	s.sel = clampSel(s.rows, u.selections[u.tab])
 	if u.tabFocus {
 		s.sel = -1
-		s.keys = "← → Tabs · ↓ Enter Open the list · R Refresh · ? Keys · Q Quit"
+		s.keys = "← → Tabs · ↓ Enter Open the list · r refresh · ? keys · q quit"
 	}
 	return s
 }
@@ -888,12 +902,12 @@ func (u *ui) listScreen() screen {
 		s.header = []cell{{text: "SETTING", width: 24}, {text: "VALUE", width: 30}, {text: "STATE"}}
 		s.rows = append(u.firewallRows(), u.pendingRows()...)
 		s.notes = []string{u.view.FirewallStatus + " · output accept"}
-		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · A Apply · O Open port · L Lock · " + keysBrowse
+		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · o open port · l lock · " + keysBrowse
 	case tabNetwork:
 		s.header = []cell{{text: "CARD", width: 12}, {text: "STATE", width: 9}, {text: "IPv4"}}
 		s.rows = append(u.networkRows(), u.pendingRows()...)
 		s.notes = []string{"IPv4 forwarding in the kernel · " + onOff(u.view.Forwarding)}
-		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · A Apply · " + keysBrowse
+		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · " + keysBrowse
 	case tabPorts:
 		s.header = []cell{{text: "PORT", width: 9, right: true}, {text: "ADDRESS", width: 20}, {text: "VERDICT", width: 11},
 			{text: "CONN", width: 4, right: true}, {text: "PROCESS"}}
@@ -921,13 +935,13 @@ func (u *ui) listScreen() screen {
 		s.keys = keysBrowse
 	}
 	if u.view.Pending != nil {
-		s.keys = strings.Replace(s.keys, "R Refresh", "C Confirm · R Refresh", 1)
+		s.keys = strings.Replace(s.keys, "r refresh", "c confirm · r refresh", 1)
 	}
 	return s
 }
 
 func (u *ui) firewallRows() []row {
-	d, saved := u.draft, u.view.Firewall
+	d, saved := u.draft, u.live()
 	changed := func(same func(firewall) bool) string {
 		if saved == nil {
 			return "not applied"
@@ -967,8 +981,8 @@ func (u *ui) firewallRows() []row {
 func (u *ui) networkRows() []row {
 	var rows []row
 	saved := natPair{}
-	if u.view.Firewall != nil {
-		saved = u.view.Firewall.NAT
+	if live := u.live(); live != nil {
+		saved = live.NAT
 	}
 	for _, nic := range u.view.Networks {
 		ipv4, palette := "no IPv4", "dim"
@@ -986,7 +1000,7 @@ func (u *ui) networkRows() []row {
 	if u.draft.NAT != (natPair{}) {
 		nat = u.draft.NAT.LAN + " → " + u.draft.NAT.WAN
 	}
-	if u.view.Firewall == nil || u.draft.NAT != saved {
+	if u.live() == nil || u.draft.NAT != saved {
 		state = "not applied"
 	}
 	ipv6, ipv6State := u.view.IPv6, ""
@@ -1174,11 +1188,11 @@ func historyPalette(status string) string {
 // Levels
 
 func (u *ui) levelScreen(l level) screen {
-	keysDetail := "↑ ↓ Scroll · Esc Back · Shift ← → Switch tab · R Refresh · Q Quit"
-	keysActions := "↑ ↓ Move · Enter Select · Esc Back · Shift ← → Switch tab · R Refresh · Q Quit"
+	keysDetail := "↑ ↓ Scroll · Esc Back · Shift ← → Switch tab · r refresh · q quit"
+	keysActions := "↑ ↓ Move · Enter Select · Esc Back · Shift ← → Switch tab · r refresh · q quit"
 	if u.view.Pending != nil {
-		keysDetail = strings.Replace(keysDetail, "R Refresh", "C Confirm · R Refresh", 1)
-		keysActions = strings.Replace(keysActions, "R Refresh", "C Confirm · R Refresh", 1)
+		keysDetail = strings.Replace(keysDetail, "r refresh", "c confirm · r refresh", 1)
+		keysActions = strings.Replace(keysActions, "r refresh", "c confirm · r refresh", 1)
 	}
 	label := func(text string) cell { return cell{text: text, width: 12, palette: "dim"} }
 	switch l.kind {
@@ -1344,7 +1358,7 @@ func (u *ui) levelScreen(l level) screen {
 			rows = append(rows, row{Text: change, Info: true})
 		}
 		rows = append(rows, row{Info: true}, row{ID: "apply-now", Text: "Apply"}, row{ID: "show-diff", Text: "Show the diff"})
-		return screen{title: u.preview.Summary, rows: rows, keys: "↑ ↓ Move · Enter Select · D Diff · Esc Back"}
+		return screen{title: u.preview.Summary, rows: rows, keys: "↑ ↓ Move · Enter Select · a apply · d diff · Esc Back"}
 	case "diff":
 		return screen{title: "Configuration diff", rows: diffRows(u.preview.diff()), sel: -2, keys: "↑ ↓ Scroll · Esc Back"}
 	case "confirm":
@@ -1373,7 +1387,8 @@ func (u *ui) levelScreen(l level) screen {
 		"Shift ← → or Tab and Shift+Tab switch tabs from anywhere.",
 		"Enter changes or toggles the line. → only opens; Esc never changes anything.",
 		"Shortcuts: Space toggles a switch or removes an open port or forward.",
-		"A Apply · O Open port · L Lock · C Confirm · R Refresh · Q Quit",
+		"v opens the change preview from any tab and level; a applies it from there.",
+		"o open port · l lock · c confirm · r refresh · ? keys · q quit",
 	} {
 		rows = append(rows, row{Text: line, Info: true})
 	}
@@ -1381,10 +1396,11 @@ func (u *ui) levelScreen(l level) screen {
 }
 
 func (u *ui) natRole(name string) string {
-	if u.view.Firewall == nil || u.view.Firewall.NAT == (natPair{}) {
+	live := u.live()
+	if live == nil || live.NAT == (natPair{}) {
 		return "not used"
 	}
-	nat := u.view.Firewall.NAT
+	nat := live.NAT
 	pair := nat.LAN + " → " + nat.WAN
 	switch name {
 	case nat.LAN:
@@ -1472,6 +1488,17 @@ func diffRows(diff string) []row {
 	return rows
 }
 
+// live is the firewall that runs now: the one a pending apply is trying,
+// otherwise the saved one. The boot file only changes on confirmation.
+func (u *ui) live() *firewall {
+	if p := u.view.Pending; p != nil && p.After[configPath].Present {
+		if _, f, _, err := splitConfig(p.After[configPath].Data); err == nil {
+			return f
+		}
+	}
+	return u.view.Firewall
+}
+
 // draftChanges counts the change lines the apply preview would list for
 // the draft: the firewall changes and the IPv6 switch. The preview's fixed
 // notes, such as the 60-second rollback, are not changes and do not count.
@@ -1480,7 +1507,7 @@ func (u *ui) draftChanges() int {
 		return 0
 	}
 	draft := u.draft
-	n := len(firewallChanges(u.view.Firewall, &draft))
+	n := len(firewallChanges(u.live(), &draft))
 	if u.ipv6 != nil {
 		n++
 	}
@@ -1614,7 +1641,11 @@ func (u *ui) View() tea.View {
 	} else if u.notice != "" {
 		add("dim", u.notice)
 	}
-	footer := wrapKeys(s.keys, max(9, u.width-2))
+	keys := s.keys
+	if k := u.kind(); u.draftChanges() > 0 && k != "edit" && k != "preview" && k != "diff" {
+		keys = "v changes · " + keys
+	}
+	footer := wrapKeys(keys, max(9, u.width-2))
 	room := max(1, u.height-len(header)-len(detail)-len(footer)-1)
 	scrollFrom := 0
 	if s.sel >= 0 {

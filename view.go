@@ -23,6 +23,7 @@ type snapshot struct {
 	History              []historyEntry
 	Pending              *pending
 	Locked               bool
+	Running              running
 	System               systemInfo
 	Net                  netState
 	NetError             string
@@ -52,6 +53,7 @@ func inspect() (snapshot, error) {
 	if err != nil {
 		return v, err
 	}
+	v.Running = readRunning(items)
 	v.FirewallStatus = "nwall firewall inactive"
 	for _, item := range items {
 		if c := item.Chain; c != nil && c.Family == "inet" && c.Table == "nwall" {
@@ -132,7 +134,7 @@ func addressScope(cidr string) string {
 	case addr.IsPrivate(), carrierNAT.Contains(addr):
 		return "local network only"
 	case addr.IsGlobalUnicast():
-		return "global, reachable from the internet"
+		return "global (public address)"
 	}
 	return "other"
 }
@@ -143,7 +145,7 @@ func addressSummary(addresses []string) string {
 		return "no addresses"
 	}
 	ordered := []string{}
-	for _, scope := range []string{"global, reachable from the internet", "local network only", "this host only", "other", "", "this link only"} {
+	for _, scope := range []string{"global (public address)", "local network only", "this host only", "other", "", "this link only"} {
 		for _, address := range addresses {
 			if addressScope(address) == scope {
 				ordered = append(ordered, address)

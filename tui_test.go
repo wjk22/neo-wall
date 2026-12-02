@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -333,7 +334,7 @@ func TestCardDetailShowsLabelsRoutesAndNAT(t *testing.T) {
 	goTo(t, u, "eth0")
 	press(u, "enter")
 	text := ansi.Strip(u.View().Content)
-	for _, want := range []string{"203.0.113.7/24", "global, reachable from the internet", "fe80::1/64", "this link only",
+	for _, want := range []string{"203.0.113.7/24", "global (public address)", "fe80::1/64", "this link only",
 		"Route       IPv4 · via 203.0.113.1 · DHCP", "IPv6 · no default route", "outside card of lan0 → eth0"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("card detail lacks %q", want)
@@ -354,7 +355,7 @@ func TestStatusLinesOpenTheirTabs(t *testing.T) {
 	u := testUI()
 	text := ansi.Strip(u.View().Content)
 	for _, want := range []string{"System", "Network", "Protection", "Access", "Neighbours",
-		"203.0.113.7 · eth0 · via 203.0.113.1", "no VPN", "active · default deny on", "1 · 443/tcp", "lan0 → eth0",
+		"203.0.113.7 · eth0 · via 203.0.113.1", "no VPN", "active · default deny on",
 		"15 SSH connections now", "coming"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("Status lacks %q", want)
@@ -373,33 +374,74 @@ func TestStatusLinesOpenTheirTabs(t *testing.T) {
 	}
 }
 
-func TestVPNScope(t *testing.T) {
+func TestVPNPerFamily(t *testing.T) {
 	links := []netLink{{Index: 2, Name: "eth0", Up: true}, {Index: 5, Name: "wg0", Kind: "wireguard", Up: true}}
-	main := netRoute{Family: "IPv4", Index: 2, Table: unix.RT_TABLE_MAIN}
 	cases := []struct {
-		routes []netRoute
-		tables []uint32
-		want   string
+		out  map[string]int
+		ipv6 bool
+		want string
 	}{
-		{[]netRoute{main}, nil, "wg0 up · split"},
-		{[]netRoute{main, {Family: "IPv4", Index: 5, Table: 51820}}, []uint32{51820}, "wg0 up · all traffic"},
-		{[]netRoute{main, {Family: "IPv4", Index: 5, Table: 51820}}, nil, "wg0 up · split"},
-		{[]netRoute{main, {Family: "IPv4", Index: 5, DstLen: 1, Table: unix.RT_TABLE_MAIN},
-			{Family: "IPv4", Index: 5, DstLen: 1, Table: unix.RT_TABLE_MAIN}}, nil, "wg0 up · all traffic"},
-		{[]netRoute{main, {Family: "IPv4", Index: 5, DstLen: 24, Table: unix.RT_TABLE_MAIN}}, nil, "wg0 up · split"},
+		{map[string]int{"IPv4": 5, "IPv6": 2}, true, "wg0 up · IPv4 through VPN · IPv6 direct"},
+		{map[string]int{"IPv4": 5, "IPv6": 5}, true, "wg0 up · IPv4 through VPN · IPv6 through VPN"},
+		{map[string]int{"IPv4": 2, "IPv6": 0}, true, "wg0 up · IPv4 direct · IPv6 no route"},
+		{map[string]int{"IPv4": -1, "IPv6": 2}, false, "wg0 up · IPv4 unknown · IPv6 off"},
 	}
 	for _, c := range cases {
-		s := netState{Links: links, Routes: c.routes, Tables: map[uint32]bool{unix.RT_TABLE_MAIN: true}}
-		for _, table := range c.tables {
-			s.Tables[table] = true
-		}
-		if got := s.vpn(); got != c.want {
+		if got := (netState{Links: links, Out: c.out}).vpn(c.ipv6); got != c.want {
 			t.Errorf("vpn() = %q, want %q", got, c.want)
 		}
 	}
+	two := append(slices.Clone(links), netLink{Index: 7, Name: "tun0", Kind: "tun", Up: true})
+	if got := (netState{Links: two, Out: map[string]int{"IPv4": 7, "IPv6": 2}}).vpn(true); got != "wg0, tun0 up · IPv4 through tun0 · IPv6 direct" {
+		t.Errorf("two tunnels: %q", got)
+	}
 	links[1].Up = false
-	if got := (netState{Links: links}).vpn(); got != "no VPN" {
+	if got := (netState{Links: links}).vpn(true); got != "no VPN" {
 		t.Errorf("a VPN interface that is down shows %q", got)
+	}
+}
+
+func TestRouteLookupFindsAnInterface(t *testing.T) {
+	out, err := routeLookup(netip.MustParseAddr("127.0.0.1"))
+	if err != nil || out <= 0 {
+		t.Fatalf("lookup for 127.0.0.1 gave interface %d, %v", out, err)
+	}
+}
+
+func TestStatusShowsRunningNotSaved(t *testing.T) {
+	line := func(u *ui, label string) string {
+		for _, l := range strings.Split(ansi.Strip(u.View().Content), "\n") {
+			if strings.Contains(l, label) {
+				return l
+			}
+		}
+		return ""
+	}
+	u := testUI()
+	u.view.Running = running{Loaded: true, Ports: []string{"443/tcp"}, NAT: natPair{"lan0", "eth0"}}
+	if l := line(u, "Open ports"); !strings.Contains(l, "1 · 443/tcp") || strings.Contains(l, "differs") {
+		t.Errorf("matching state: %q", l)
+	}
+	u.view.Running = running{}
+	if l := line(u, "Open ports"); !strings.Contains(l, "none running · 1 port saved · not loaded (flushed)") {
+		t.Errorf("flushed ports: %q", l)
+	}
+	if l := line(u, "NAT  "); !strings.Contains(l, "off · lan0 → eth0 saved · not loaded (flushed)") {
+		t.Errorf("flushed NAT: %q", l)
+	}
+	u.view.Running = running{Loaded: true, Ports: []string{"443/tcp", "8443/tcp"}}
+	if l := line(u, "Open ports"); !strings.Contains(l, "2 · 443/tcp, 8443/tcp · saved differs: 1 · 443/tcp") {
+		t.Errorf("drifted ports: %q", l)
+	}
+	if l := line(u, "NAT  "); !strings.Contains(l, "off · saved differs: lan0 → eth0") {
+		t.Errorf("drifted NAT: %q", l)
+	}
+	next := *u.view.Firewall
+	next.Ports = append(next.Ports, port{"tcp", 8443})
+	block, _ := managed(&next)
+	u.view.Pending = &pending{Deadline: 1 << 62, After: files{configPath: {Present: true, Data: activeConfig(nil, block)}}}
+	if l := line(u, "Open ports"); !strings.Contains(l, "2 · 443/tcp, 8443/tcp · pending apply") {
+		t.Errorf("pending ports: %q", l)
 	}
 }
 
@@ -421,5 +463,84 @@ func TestPortConnectionsGroupedByRemote(t *testing.T) {
 	u.view.Connections = nil
 	if text := ansi.Strip(u.View().Content); !strings.Contains(text, "nobody right now") {
 		t.Error("a port without connections does not say so")
+	}
+}
+
+func TestChangesKeyAndApplyFromPreview(t *testing.T) {
+	u := testUI()
+	u.tab = tabFirewall
+	press(u, "a")
+	if u.busy {
+		t.Fatal("a outside the preview started something")
+	}
+	goTo(t, u, "Allow ping")
+	press(u, "space", "shift+right", "shift+right")
+	goTo(t, u, "22/tcp")
+	press(u, "enter")
+	keys := ansi.Strip(u.View().Content)
+	if !strings.Contains(keys, "v changes") {
+		t.Fatal("the bottom bar does not offer v changes")
+	}
+	press(u, "v")
+	if !u.busy {
+		t.Fatal("v in a detail level did not open the change preview")
+	}
+	u.busy = false
+	u.Update(planMsg{plan: plan{Summary: "Update", Changes: []string{"Disable the explicit ping allowance"}}})
+	if u.kind() != "preview" || len(u.levels) != 2 {
+		t.Fatalf("the preview did not open on top of the detail: %s", u.path())
+	}
+	if strings.Contains(ansi.Strip(u.View().Content), "v changes") {
+		t.Fatal("the preview still offers v changes")
+	}
+	press(u, "d", "v")
+	if u.kind() != "preview" {
+		t.Fatalf("v in the diff went to %q", u.kind())
+	}
+	press(u, "a")
+	if !u.busy || len(u.levels) != 0 {
+		t.Fatal("a in the preview did not apply")
+	}
+}
+
+func TestShortcutLettersAreLowercase(t *testing.T) {
+	u := testUI()
+	u.view.Pending = &pending{Deadline: 1 << 62}
+	check := func() {
+		for _, label := range strings.Split(u.screen().keys, " · ") {
+			if len(label) > 1 && label[1] == ' ' && label[0] >= 'A' && label[0] <= 'Z' {
+				t.Errorf("%s: shortcut %q is not lowercase", u.path(), label)
+			}
+		}
+	}
+	for range tabs {
+		check()
+		press(u, "down", "enter")
+		check()
+		press(u, "esc", "shift+right")
+	}
+	u.Update(planMsg{plan: plan{Summary: "Update"}})
+	check()
+	press(u, "?")
+	for _, r := range u.screen().rows {
+		if strings.Contains(r.Text, "A Apply") || strings.Contains(r.Text, "Q Quit") {
+			t.Errorf("help shows an uppercase shortcut: %q", r.Text)
+		}
+	}
+}
+
+func TestPendingApplyCountsAsLive(t *testing.T) {
+	u := testUI()
+	next := *u.view.Firewall
+	next.Ping = false
+	block, err := managed(&next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingView := u.view
+	pendingView.Pending = &pending{Deadline: 1 << 62, After: files{configPath: {Present: true, Mode: 0644, Data: activeConfig(nil, block)}}}
+	u.Update(viewMsg{view: pendingView, reloadSettings: true})
+	if u.draft.Ping || u.draftChanges() != 0 {
+		t.Fatalf("during a pending apply the draft shows ping %v and %d changes", u.draft.Ping, u.draftChanges())
 	}
 }

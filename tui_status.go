@@ -45,7 +45,7 @@ func (u *ui) statusRows() []row {
 			card := v.Net.linkName(r.Index)
 			address := mainAddress(v.Networks, card, family)
 			if family == "IPv6" && address != "" {
-				scope, _, _ := strings.Cut(addressScope(address+"/128"), ",")
+				scope, _, _ := strings.Cut(addressScope(address+"/128"), " (")
 				address += " (" + scope + ")"
 			}
 			if address == "" {
@@ -58,7 +58,7 @@ func (u *ui) statusRows() []row {
 			add("Network", family, address+" · "+card+" · "+via, "", tabNetwork)
 		}
 	}
-	vpn, palette := v.Net.vpn(), ""
+	vpn, palette := v.Net.vpn(v.IPv6), ""
 	if v.NetError != "" {
 		vpn, palette = v.NetError, "warn"
 	} else if vpn == "no VPN" {
@@ -77,17 +77,9 @@ func (u *ui) statusRows() []row {
 		}
 	}
 	add("Protection", "Firewall", firewall, palette, tabFirewall)
-	ports, nat := "none", "off"
-	if f := v.Firewall; f != nil {
-		if len(f.Ports) > 0 {
-			ports = fmt.Sprintf("%d · %s", len(f.Ports), portsText(f.Ports))
-		}
-		if f.NAT != (natPair{}) {
-			nat = f.NAT.LAN + " → " + f.NAT.WAN
-		}
-	}
-	add("Protection", "Open ports", ports, "", tabFirewall)
-	add("Protection", "NAT", nat, "", tabNetwork)
+	ports, portsPalette, nat, natPalette := u.runningProtection()
+	add("Protection", "Open ports", ports, portsPalette, tabFirewall)
+	add("Protection", "NAT", nat, natPalette, tabNetwork)
 	add("Protection", "IPv6", onOff(v.IPv6), "", tabNetwork)
 	if p := v.Pending; p != nil {
 		rows = append(rows, row{ID: "pending", Cells: []cell{{text: "", width: 11}, {text: "Apply", width: 11, palette: "dim"},
@@ -133,6 +125,68 @@ func (u *ui) statusRows() []row {
 	}
 	add("Neighbours", "Docker", docker, palette, tabDocker)
 	return rows
+}
+
+// runningProtection describes the open ports and NAT that actually run.
+// When the saved configuration differs, or an apply is pending, it says so.
+func (u *ui) runningProtection() (string, string, string, string) {
+	v := u.view
+	portList := func(ports []string) string {
+		if len(ports) == 0 {
+			return "none"
+		}
+		return fmt.Sprintf("%d · %s", len(ports), strings.Join(ports, ", "))
+	}
+	natText := func(n natPair) string {
+		if n == (natPair{}) {
+			return "off"
+		}
+		return n.LAN + " → " + n.WAN
+	}
+	var saved []string
+	savedNAT := natPair{}
+	if f := v.Firewall; f != nil {
+		for _, p := range f.Ports {
+			saved = append(saved, p.String())
+		}
+		savedNAT = f.NAT
+	}
+	if p := v.Pending; p != nil && !p.KeepFirewall {
+		var ports []string
+		nat := natPair{}
+		if f := u.live(); f != nil {
+			for _, x := range f.Ports {
+				ports = append(ports, x.String())
+			}
+			nat = f.NAT
+		}
+		return portList(ports) + " · pending apply", "warn", natText(nat) + " · pending apply", "warn"
+	}
+	run := v.Running
+	if !run.Loaded {
+		ports, portsPalette := "none running", "dim"
+		if n := len(saved); n > 0 {
+			word := "ports"
+			if n == 1 {
+				word = "port"
+			}
+			ports, portsPalette = fmt.Sprintf("none running · %d %s saved · not loaded (flushed)", n, word), "block"
+		}
+		nat, natPalette := "off", "dim"
+		if savedNAT != (natPair{}) {
+			nat, natPalette = "off · "+natText(savedNAT)+" saved · not loaded (flushed)", "block"
+		}
+		return ports, portsPalette, nat, natPalette
+	}
+	ports, portsPalette := portList(run.Ports), ""
+	if !slices.Equal(slices.Sorted(slices.Values(run.Ports)), slices.Sorted(slices.Values(saved))) {
+		ports, portsPalette = ports+" · saved differs: "+strings.TrimPrefix(portList(saved), "0 · "), "warn"
+	}
+	nat, natPalette := natText(run.NAT), ""
+	if run.NAT != savedNAT {
+		nat, natPalette = nat+" · saved differs: "+natText(savedNAT), "warn"
+	}
+	return ports, portsPalette, nat, natPalette
 }
 
 type remoteGroup struct {
