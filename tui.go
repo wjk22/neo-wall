@@ -13,10 +13,11 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-var tabs = []string{"Firewall", "Network", "Ports", "SSH", "fail2ban", "Docker", "History"}
+var tabs = []string{"Status", "Firewall", "Network", "Ports", "SSH", "fail2ban", "Docker", "History"}
 
 const (
-	tabFirewall = iota
+	tabStatus = iota
+	tabFirewall
 	tabNetwork
 	tabPorts
 	tabSSH
@@ -75,7 +76,7 @@ type ui struct {
 	ipv6          *bool
 	tab           int
 	tabFocus      bool
-	selections    [7]int
+	selections    [8]int
 	levels        []level
 	width, height int
 	err, notice   string
@@ -436,6 +437,11 @@ func (u *ui) listKey(key string, s screen) tea.Cmd {
 func (u *ui) listAction(r row, key string) tea.Cmd {
 	opens := key != "space"
 	switch r.ID {
+	case "goto":
+		if opens {
+			u.switchTab(r.Index - u.tab)
+		}
+		return nil
 	case "pending":
 		if opens {
 			u.push(level{kind: "confirm", sel: -1})
@@ -875,25 +881,32 @@ func (u *ui) pendingRows() []row {
 func (u *ui) listScreen() screen {
 	var s screen
 	switch u.tab {
+	case tabStatus:
+		s.rows = append(u.statusRows(), u.pendingRows()...)
+		s.keys = "↑ ↓ Move · Enter Open the tab · " + keysBrowse
 	case tabFirewall:
 		s.header = []cell{{text: "SETTING", width: 24}, {text: "VALUE", width: 30}, {text: "STATE"}}
 		s.rows = append(u.firewallRows(), u.pendingRows()...)
 		s.notes = []string{u.view.FirewallStatus + " · output accept"}
 		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · A Apply · O Open port · L Lock · " + keysBrowse
 	case tabNetwork:
-		s.header = []cell{{text: "CARD", width: 12}, {text: "STATE", width: 9}, {text: "NAT", width: 9}, {text: "ADDRESSES"}}
+		s.header = []cell{{text: "CARD", width: 12}, {text: "STATE", width: 9}, {text: "IPv4"}}
 		s.rows = append(u.networkRows(), u.pendingRows()...)
 		s.notes = []string{"IPv4 forwarding in the kernel · " + onOff(u.view.Forwarding)}
 		s.keys = "↑ ↓ Move · Enter Select · Space Toggle · A Apply · " + keysBrowse
 	case tabPorts:
-		s.header = []cell{{text: "PORT", width: 9, right: true}, {text: "ADDRESS", width: 22}, {text: "VERDICT", width: 11}, {text: "PROCESS"}}
+		s.header = []cell{{text: "PORT", width: 9, right: true}, {text: "ADDRESS", width: 20}, {text: "VERDICT", width: 11},
+			{text: "CONN", width: 4, right: true}, {text: "PROCESS"}}
 		s.rows = append(u.portRows(), u.pendingRows()...)
 		if sel := clampSel(s.rows, u.selections[u.tab]); sel >= 0 && s.rows[sel].ID == "port-group" {
 			if g, ok := u.portGroup(s.rows[sel].Key); ok {
 				s.notes = append(s.notes, unique(reasons(g.listeners))...)
 			}
 		}
-		s.notes = append(s.notes, "Host firewall view. Upstream reachability is unknown.")
+		s.notes = append(s.notes, "Host firewall view. Upstream reachability is unknown.", "CONN: established connections right now.")
+		if u.view.ConnError != "" {
+			s.notes = append(s.notes, u.view.ConnError)
+		}
 		s.keys = "↑ ↓ Move · Enter Details · " + keysBrowse
 	case tabSSH:
 		s.header = []cell{{text: "SETTING", width: 13}, {text: "VALUE", width: 26}, {text: "NOTE"}}
@@ -958,16 +971,16 @@ func (u *ui) networkRows() []row {
 		saved = u.view.Firewall.NAT
 	}
 	for _, nic := range u.view.Networks {
-		role := ""
-		switch nic.Name {
-		case saved.LAN:
-			role = "inside"
-		case saved.WAN:
-			role = "outside"
+		ipv4, palette := "no IPv4", "dim"
+		for _, address := range nic.Addresses {
+			if prefix, err := netip.ParsePrefix(address); err == nil && prefix.Addr().Is4() {
+				ipv4, palette = address, ""
+				break
+			}
 		}
 		rows = append(rows, row{ID: "nic", Key: nic.Name, Cells: []cell{
 			{text: terminalText(nic.Name), width: 12}, {text: nic.State, width: 9, palette: statePalette(nic.State)},
-			{text: role, width: 9}, {text: addressSummary(nic.Addresses)}}})
+			{text: ipv4, palette: palette}}})
 	}
 	nat, state := "off", ""
 	if u.draft.NAT != (natPair{}) {
@@ -981,10 +994,11 @@ func (u *ui) networkRows() []row {
 		ipv6, ipv6State = !*u.ipv6, "not applied"
 	}
 	setting := func(id, label, value, state string) row {
-		return row{ID: id, Cells: []cell{{text: label, width: 12}, {text: value, width: 20}, {text: state, palette: "accent"}}}
+		return row{ID: id, Cells: []cell{{text: label, width: 12}, {text: value, width: 30}, {text: state, palette: "accent"}}}
 	}
 	apply := row{ID: "apply", Cells: []cell{{text: "Apply…", width: 12}, {text: "preview the changes", palette: "dim"}}}
-	return append(rows, setting("nat", "NAT", nat, state), setting("ipv6", "IPv6", onOff(ipv6), ipv6State), apply)
+	return append(rows, row{Info: true}, row{Info: true, Palette: "dim", Cells: []cell{{text: "SETTINGS"}}},
+		setting("nat", "NAT", nat, state), setting("ipv6", "IPv6", onOff(ipv6), ipv6State), apply)
 }
 
 func statePalette(state string) string {
@@ -1101,10 +1115,14 @@ func (u *ui) portRows() []row {
 	var rows []row
 	for _, g := range groupPorts(u.view.Ports.Listeners) {
 		word, palette := combinedVerdict(g.listeners)
+		count := ""
+		if g.port.Protocol == "tcp" {
+			count = fmt.Sprint(established(u.view.Connections, g.port))
+		}
 		rows = append(rows, row{ID: "port-group", Key: g.port.String(), Cells: []cell{
 			{text: g.port.String(), width: 9, right: true},
-			{text: strings.Join(g.column(func(l listener) string { return l.Addr.String() }), ", "), width: 22},
-			{text: word, width: 11, palette: palette},
+			{text: strings.Join(g.column(func(l listener) string { return l.Addr.String() }), ", "), width: 20},
+			{text: word, width: 11, palette: palette}, {text: count, width: 4, right: true},
 			{text: strings.Join(g.column(func(l listener) string { return l.Owner }), ", ")}}})
 	}
 	if len(rows) == 0 {
@@ -1203,6 +1221,7 @@ func (u *ui) levelScreen(l level) screen {
 					{text: w, width: 11, palette: p}, {text: x.Owner}}})
 			}
 		}
+		rows = append(append(rows, row{Info: true}), u.connectionRows(g.port)...)
 		return screen{rows: rows, keys: keysDetail, notes: []string{"Host firewall view. Upstream reachability is unknown."}}
 	case "nic":
 		var nic *nicView
@@ -1211,6 +1230,7 @@ func (u *ui) levelScreen(l level) screen {
 				nic = &u.view.Networks[i]
 			}
 		}
+		label := func(text string) cell { return cell{text: text, width: 10, palette: "dim"} }
 		if nic == nil {
 			return screen{rows: []row{{Text: "This card is no longer present.", Info: true}}, keys: keysDetail}
 		}
@@ -1220,7 +1240,7 @@ func (u *ui) levelScreen(l level) screen {
 			if i == 0 {
 				name = "Addresses"
 			}
-			rows = append(rows, row{Info: true, Cells: []cell{label(name), {text: address, width: 42}, {text: addressScope(address), palette: "dim"}}})
+			rows = append(rows, row{Info: true, Cells: []cell{label(name), {text: address, width: 28}, {text: addressScope(address), palette: "dim"}}})
 		}
 		if len(nic.Addresses) == 0 {
 			rows = append(rows, row{Info: true, Cells: []cell{label("Addresses"), {text: "none"}}})
@@ -1244,8 +1264,8 @@ func (u *ui) levelScreen(l level) screen {
 		}
 		rows = append(rows, row{Info: true}, row{Info: true, Cells: []cell{label("NAT"), {text: u.natRole(nic.Name)}}})
 		var notes []string
-		if u.view.RouteError != "" {
-			notes = append(notes, u.view.RouteError)
+		if u.view.NetError != "" {
+			notes = append(notes, u.view.NetError)
 		}
 		return screen{rows: rows, keys: keysDetail, notes: notes}
 	case "nat":
@@ -1347,6 +1367,7 @@ func (u *ui) levelScreen(l level) screen {
 	}
 	var rows []row
 	for _, line := range []string{
+		"nwall opens on Status; Enter on a Status line opens its tab.",
 		"Every tab is a list. ↑ ↓ move, Enter or → opens the line, Esc or ← goes back one level.",
 		"← in a list goes up to the tab bar, where ← → change the tab and ↓ or Enter go back into the list.",
 		"Shift ← → or Tab and Shift+Tab switch tabs from anywhere.",

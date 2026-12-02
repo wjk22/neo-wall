@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/sys/unix"
 )
 
 func testUI() *ui {
@@ -36,6 +37,22 @@ func testUI() *ui {
 			{ID: "original", User: "root", Status: "original", Summary: "Untouched original", Time: time.Now()},
 		},
 	}})
+	u.login.ssh = &sshSession{Local: netip.MustParseAddrPort("203.0.113.7:22"), Peer: netip.MustParseAddrPort("198.51.100.4:50000")}
+	u.view.Net = netState{Links: []netLink{{Index: 2, Name: "eth0", Up: true}},
+		Routes: []netRoute{{Family: "IPv4", Index: 2, Gateway: netip.MustParseAddr("203.0.113.1"), Table: unix.RT_TABLE_MAIN, Protocol: unix.RTPROT_DHCP}},
+		Tables: map[uint32]bool{unix.RT_TABLE_MAIN: true}}
+	u.view.FirewallStatus = "nwall firewall active · input drop"
+	for i := range 15 {
+		state, owner := "established", "sshd-session (900)"
+		if i == 14 {
+			state, owner = "time-wait", ""
+		}
+		u.view.Connections = append(u.view.Connections, connection{Port: port{"tcp", 22},
+			Local: netip.MustParseAddrPort("203.0.113.7:22"), Remote: netip.AddrPortFrom(netip.MustParseAddr("203.0.113.9"), uint16(40000+i)),
+			State: state, Owner: owner})
+	}
+	u.view.Connections = append(u.view.Connections, connection{Port: port{"tcp", 22}, Local: u.login.ssh.Local,
+		Remote: u.login.ssh.Peer, State: "established", Owner: "sshd-session (901)"})
 	u.history["20261201T235806.994070810Z"] = historyDetail{changes: []string{"NAT on: lan0 → eth0"}, diff: "+x\n"}
 	u.sshDetail["users"] = []row{{Text: "PasswordAuthentication", Info: true}}
 	return u
@@ -159,7 +176,10 @@ func TestPreviewDiffAndConfirmWithArrows(t *testing.T) {
 
 func TestTabSwitching(t *testing.T) {
 	u := testUI()
-	press(u, "down", "enter")
+	if u.tab != tabStatus {
+		t.Fatalf("nwall opens on %s, not Status", tabs[u.tab])
+	}
+	press(u, "shift+right", "down", "enter")
 	press(u, "shift+right")
 	if u.tab != tabNetwork || len(u.levels) != 0 || u.tabFocus {
 		t.Fatal("Shift+→ did not land on the next tab's list")
@@ -172,8 +192,8 @@ func TestTabSwitching(t *testing.T) {
 	if u.tab != tabNetwork {
 		t.Fatalf("Shift+Tab and Shift+← reached %s", tabs[u.tab])
 	}
-	press(u, "shift+left")
-	if u.tab != tabFirewall {
+	press(u, "shift+left", "shift+left")
+	if u.tab != tabStatus {
 		t.Fatalf("Shift+← reached %s", tabs[u.tab])
 	}
 	press(u, "left", "left")
@@ -188,6 +208,7 @@ func TestTabSwitching(t *testing.T) {
 
 func TestChangesCountMatchesPreview(t *testing.T) {
 	u := testUI()
+	u.tab = tabFirewall
 	top := func() string { return ansi.Strip(strings.SplitN(u.View().Content, "\n", 2)[0]) }
 	if strings.Contains(top(), "change") {
 		t.Fatal("a fresh draft shows changes")
@@ -312,8 +333,8 @@ func TestCardDetailShowsLabelsRoutesAndNAT(t *testing.T) {
 	goTo(t, u, "eth0")
 	press(u, "enter")
 	text := ansi.Strip(u.View().Content)
-	for _, want := range []string{"203.0.113.7/24", "global", "fe80::1/64", "this link",
-		"Route         IPv4 · via 203.0.113.1 · DHCP", "IPv6 · no default route", "outside card of lan0 → eth0"} {
+	for _, want := range []string{"203.0.113.7/24", "global, reachable from the internet", "fe80::1/64", "this link only",
+		"Route       IPv4 · via 203.0.113.1 · DHCP", "IPv6 · no default route", "outside card of lan0 → eth0"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("card detail lacks %q", want)
 		}
@@ -321,10 +342,84 @@ func TestCardDetailShowsLabelsRoutesAndNAT(t *testing.T) {
 }
 
 func TestRouteOrigin(t *testing.T) {
-	for protocol, want := range map[string]string{"": "static", "boot": "static", "static": "static",
-		"dhcp": "DHCP", "ra": "router advertisement", "kernel": "kernel", "bird": "bird"} {
+	for protocol, want := range map[uint8]string{unix.RTPROT_BOOT: "static", unix.RTPROT_STATIC: "static",
+		unix.RTPROT_DHCP: "DHCP", unix.RTPROT_RA: "router advertisement", unix.RTPROT_KERNEL: "kernel", 186: "protocol 186"} {
 		if got := routeOrigin(protocol); got != want {
-			t.Errorf("routeOrigin(%q) = %q, want %q", protocol, got, want)
+			t.Errorf("routeOrigin(%d) = %q, want %q", protocol, got, want)
 		}
+	}
+}
+
+func TestStatusLinesOpenTheirTabs(t *testing.T) {
+	u := testUI()
+	text := ansi.Strip(u.View().Content)
+	for _, want := range []string{"System", "Network", "Protection", "Access", "Neighbours",
+		"203.0.113.7 · eth0 · via 203.0.113.1", "no VPN", "active · default deny on", "1 · 443/tcp", "lan0 → eth0",
+		"15 SSH connections now", "coming"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("Status lacks %q", want)
+		}
+	}
+	for i, r := range u.screen().rows {
+		if r.Info {
+			continue
+		}
+		u = testUI()
+		u.selections[tabStatus] = i
+		press(u, "enter")
+		if u.tab != r.Index || len(u.levels) != 0 || u.tabFocus {
+			t.Errorf("Status line %q opened %s, want %s", rowText(r), tabs[u.tab], tabs[r.Index])
+		}
+	}
+}
+
+func TestVPNScope(t *testing.T) {
+	links := []netLink{{Index: 2, Name: "eth0", Up: true}, {Index: 5, Name: "wg0", Kind: "wireguard", Up: true}}
+	main := netRoute{Family: "IPv4", Index: 2, Table: unix.RT_TABLE_MAIN}
+	cases := []struct {
+		routes []netRoute
+		tables []uint32
+		want   string
+	}{
+		{[]netRoute{main}, nil, "wg0 up · split"},
+		{[]netRoute{main, {Family: "IPv4", Index: 5, Table: 51820}}, []uint32{51820}, "wg0 up · all traffic"},
+		{[]netRoute{main, {Family: "IPv4", Index: 5, Table: 51820}}, nil, "wg0 up · split"},
+		{[]netRoute{main, {Family: "IPv4", Index: 5, DstLen: 1, Table: unix.RT_TABLE_MAIN},
+			{Family: "IPv4", Index: 5, DstLen: 1, Table: unix.RT_TABLE_MAIN}}, nil, "wg0 up · all traffic"},
+		{[]netRoute{main, {Family: "IPv4", Index: 5, DstLen: 24, Table: unix.RT_TABLE_MAIN}}, nil, "wg0 up · split"},
+	}
+	for _, c := range cases {
+		s := netState{Links: links, Routes: c.routes, Tables: map[uint32]bool{unix.RT_TABLE_MAIN: true}}
+		for _, table := range c.tables {
+			s.Tables[table] = true
+		}
+		if got := s.vpn(); got != c.want {
+			t.Errorf("vpn() = %q, want %q", got, c.want)
+		}
+	}
+	links[1].Up = false
+	if got := (netState{Links: links}).vpn(); got != "no VPN" {
+		t.Errorf("a VPN interface that is down shows %q", got)
+	}
+}
+
+func TestPortConnectionsGroupedByRemote(t *testing.T) {
+	u := testUI()
+	u.tab = tabPorts
+	goTo(t, u, "22/tcp")
+	if row := rowText(u.screen().rows[u.screen().sel]); !strings.Contains(row, " 15 ") {
+		t.Errorf("the 22/tcp line does not count 15 established connections: %q", row)
+	}
+	press(u, "enter")
+	text := ansi.Strip(u.View().Content)
+	for _, want := range []string{"203.0.113.9", "  15  14 established, 1 time-wait · sshd-session ×14",
+		"198.51.100.4", "your session · 1 established"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("port detail lacks %q:\n%s", want, text)
+		}
+	}
+	u.view.Connections = nil
+	if text := ansi.Strip(u.View().Content); !strings.Contains(text, "nobody right now") {
+		t.Error("a port without connections does not say so")
 	}
 }

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"encoding/json"
-	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -25,7 +23,11 @@ type snapshot struct {
 	History              []historyEntry
 	Pending              *pending
 	Locked               bool
-	RouteError           string
+	System               systemInfo
+	Net                  netState
+	NetError             string
+	Connections          []connection
+	ConnError            string
 }
 
 func inspect() (snapshot, error) {
@@ -92,12 +94,18 @@ func inspect() (snapshot, error) {
 		}
 		v.Networks = append(v.Networks, row)
 	}
-	routes, err := defaultRoutes()
+	v.System = inspectSystem()
+	v.Net, err = readNetState()
 	if err != nil {
-		v.RouteError = "Routes could not be read: " + displayError(err)
+		v.NetError = "Routes could not be read: " + displayError(err)
 	}
+	routes := v.Net.cardRoutes()
 	for i := range v.Networks {
 		v.Networks[i].Routes = routes[v.Networks[i].Name]
+	}
+	v.Connections, err = inspectConnections(v.Ports.Listeners)
+	if err != nil {
+		v.ConnError = "Connections could not be read: " + displayError(err)
 	}
 	v.History, err = historyList()
 	if err != nil {
@@ -105,53 +113,6 @@ func inspect() (snapshot, error) {
 	}
 	v.Pending, err = currentPending()
 	return v, err
-}
-
-// defaultRoutes lists each card's default routes as "IPv4 · via 192.0.2.1 · DHCP".
-// It only reads them; nwall does not change routes.
-func defaultRoutes() (map[string][]string, error) {
-	routes := map[string][]string{}
-	for _, family := range [][2]string{{"-4", "IPv4"}, {"-6", "IPv6"}} {
-		out, err := run(nil, "ip", "-j", family[0], "route", "show", "default")
-		if err != nil {
-			return routes, err
-		}
-		var found []struct {
-			Gateway, Dev, Protocol string
-			Metric                 int
-		}
-		if err := json.Unmarshal(out, &found); err != nil {
-			return routes, err
-		}
-		for _, r := range found {
-			via := "direct"
-			if r.Gateway != "" {
-				via = "via " + terminalText(r.Gateway)
-			}
-			line := fmt.Sprintf("%s · %s · %s", family[1], via, routeOrigin(r.Protocol))
-			if r.Metric != 0 {
-				line += fmt.Sprintf(" · metric %d", r.Metric)
-			}
-			routes[r.Dev] = append(routes[r.Dev], line)
-		}
-	}
-	return routes, nil
-}
-
-// routeOrigin names how a route was added. ip leaves the protocol out for
-// "boot", which ifupdown and manual configuration use.
-func routeOrigin(protocol string) string {
-	switch protocol {
-	case "", "boot", "static":
-		return "static"
-	case "dhcp":
-		return "DHCP"
-	case "ra":
-		return "router advertisement"
-	case "kernel":
-		return "kernel"
-	}
-	return terminalText(protocol)
 }
 
 var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
@@ -165,13 +126,13 @@ func addressScope(cidr string) string {
 	addr := prefix.Addr()
 	switch {
 	case addr.IsLoopback():
-		return "this host"
+		return "this host only"
 	case addr.IsLinkLocalUnicast():
-		return "this link"
+		return "this link only"
 	case addr.IsPrivate(), carrierNAT.Contains(addr):
-		return "local network"
+		return "local network only"
 	case addr.IsGlobalUnicast():
-		return "global"
+		return "global, reachable from the internet"
 	}
 	return "other"
 }
@@ -182,7 +143,7 @@ func addressSummary(addresses []string) string {
 		return "no addresses"
 	}
 	ordered := []string{}
-	for _, scope := range []string{"global", "local network", "this host", "other", "", "this link"} {
+	for _, scope := range []string{"global, reachable from the internet", "local network only", "this host only", "other", "", "this link only"} {
 		for _, address := range addresses {
 			if addressScope(address) == scope {
 				ordered = append(ordered, address)
