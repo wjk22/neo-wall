@@ -38,6 +38,14 @@ func (u *ui) statusRows() []row {
 		switch {
 		case family == "IPv6" && !v.IPv6:
 			add("Network", family, "off in the kernel", "dim", tabNetwork)
+		case len(routes) == 0 && v.Net.Out[family] > 0:
+			// No default in the main table, but a policy rule routes it.
+			card := v.Net.linkName(v.Net.Out[family])
+			address := mainAddress(v.Networks, card, family)
+			if address == "" {
+				address = "no address"
+			}
+			add("Network", family, address+" · "+card+" · policy route", "", tabNetwork)
 		case len(routes) == 0:
 			add("Network", family, "no route out", "warn", tabNetwork)
 		default:
@@ -109,7 +117,11 @@ func (u *ui) statusRows() []row {
 		if n == 1 {
 			word = "connection"
 		}
-		add("Access", "Connected", fmt.Sprintf("%d SSH %s now", n, word), "", tabPorts)
+		if v.ConnError != "" {
+			add("Access", "Connected", "unknown · "+v.ConnError, "warn", tabPorts)
+		} else {
+			add("Access", "Connected", fmt.Sprintf("%d SSH %s at last refresh", n, word), "", tabPorts)
+		}
 	}
 
 	add("Neighbours", "fail2ban", "coming", "dim", tabFail2ban)
@@ -204,6 +216,9 @@ func (u *ui) connectionRows(p port) []row {
 	if p.Protocol != "tcp" {
 		return []row{{Info: true, Cells: []cell{label, {text: "UDP has no connections to list", palette: "dim"}}}}
 	}
+	if u.view.ConnError != "" {
+		return []row{{Info: true, Cells: []cell{label, {text: "unknown · " + u.view.ConnError, palette: "warn"}}}}
+	}
 	var groups []*remoteGroup
 	for _, c := range u.view.Connections {
 		if c.Port != p {
@@ -229,7 +244,7 @@ func (u *ui) connectionRows(p port) []row {
 		}
 	}
 	if len(groups) == 0 {
-		return []row{{Info: true, Cells: []cell{label, {text: "nobody right now", palette: "dim"}}}}
+		return []row{{Info: true, Cells: []cell{label, {text: "nobody at last refresh", palette: "dim"}}}}
 	}
 	slices.SortStableFunc(groups, func(a, b *remoteGroup) int {
 		if a.mine != b.mine {

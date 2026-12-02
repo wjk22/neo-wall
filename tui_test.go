@@ -41,7 +41,7 @@ func testUI() *ui {
 	u.login.ssh = &sshSession{Local: netip.MustParseAddrPort("203.0.113.7:22"), Peer: netip.MustParseAddrPort("198.51.100.4:50000")}
 	u.view.Net = netState{Links: []netLink{{Index: 2, Name: "eth0", Up: true}},
 		Routes: []netRoute{{Family: "IPv4", Index: 2, Gateway: netip.MustParseAddr("203.0.113.1"), Table: unix.RT_TABLE_MAIN, Protocol: unix.RTPROT_DHCP}},
-		Tables: map[uint32]bool{unix.RT_TABLE_MAIN: true}}
+		Tables: map[string]map[uint32]bool{"IPv4": {unix.RT_TABLE_MAIN: true}, "IPv6": {unix.RT_TABLE_MAIN: true}}}
 	u.view.FirewallStatus = "nwall firewall active · input drop"
 	for i := range 15 {
 		state, owner := "established", "sshd-session (900)"
@@ -356,7 +356,7 @@ func TestStatusLinesOpenTheirTabs(t *testing.T) {
 	text := ansi.Strip(u.View().Content)
 	for _, want := range []string{"System", "Network", "Protection", "Access", "Neighbours",
 		"203.0.113.7 · eth0 · via 203.0.113.1", "no VPN", "active · default deny on",
-		"15 SSH connections now", "coming"} {
+		"15 SSH connections at last refresh", "coming"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("Status lacks %q", want)
 		}
@@ -461,7 +461,7 @@ func TestPortConnectionsGroupedByRemote(t *testing.T) {
 		}
 	}
 	u.view.Connections = nil
-	if text := ansi.Strip(u.View().Content); !strings.Contains(text, "nobody right now") {
+	if text := ansi.Strip(u.View().Content); !strings.Contains(text, "nobody at last refresh") {
 		t.Error("a port without connections does not say so")
 	}
 }
@@ -542,5 +542,31 @@ func TestPendingApplyCountsAsLive(t *testing.T) {
 	u.Update(viewMsg{view: pendingView, reloadSettings: true})
 	if u.draft.Ping || u.draftChanges() != 0 {
 		t.Fatalf("during a pending apply the draft shows ping %v and %d changes", u.draft.Ping, u.draftChanges())
+	}
+}
+
+func TestPolicyRoutesStayInTheirFamily(t *testing.T) {
+	s := netState{Links: []netLink{{Index: 2, Name: "eth0"}, {Index: 5, Name: "wg0"}},
+		Routes: []netRoute{{Family: "IPv4", Index: 5, Table: 51820}, {Family: "IPv6", Index: 5, Table: 51820}},
+		Tables: map[string]map[uint32]bool{"IPv4": {unix.RT_TABLE_MAIN: true, 51820: true}, "IPv6": {unix.RT_TABLE_MAIN: true}}}
+	routes := s.cardRoutes()["wg0"]
+	if len(routes) != 1 || !strings.HasPrefix(routes[0], "IPv4 ") {
+		t.Fatalf("an IPv4 rule's table marked other families: %q", routes)
+	}
+}
+
+func TestStatusUsesTheLookupForAPolicyOnlyRoute(t *testing.T) {
+	u := testUI()
+	u.view.Net.Links = append(u.view.Net.Links, netLink{Index: 5, Name: "wg0", Kind: "wireguard", Up: true})
+	u.view.Net.Routes = nil
+	u.view.Net.Out = map[string]int{"IPv4": 5}
+	u.view.Networks = append(u.view.Networks, nicView{Name: "wg0", State: "up", Addresses: []string{"10.66.0.2/24"}})
+	text := ansi.Strip(u.View().Content)
+	if !strings.Contains(text, "10.66.0.2 · wg0 · policy route") || !strings.Contains(text, "wg0 up · IPv4 through VPN") {
+		t.Fatalf("policy-only default:\n%s", text)
+	}
+	u.view.ConnError = "Connections could not be read: denied"
+	if text := ansi.Strip(u.View().Content); !strings.Contains(text, "Connected    unknown") {
+		t.Fatalf("unreadable connections show as a number:\n%s", text)
 	}
 }

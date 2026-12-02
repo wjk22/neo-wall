@@ -80,7 +80,7 @@ type netRoute struct {
 type netState struct {
 	Links  []netLink
 	Routes []netRoute
-	Tables map[uint32]bool // tables a policy rule sends traffic to
+	Tables map[string]map[uint32]bool // per family, the tables a policy rule sends traffic to
 	// Out is the interface the kernel picks for a public destination, per
 	// family: 0 means no route, -1 that the lookup failed.
 	Out map[string]int
@@ -120,7 +120,8 @@ func nlDump(request, family int) ([]syscall.NetlinkMessage, error) {
 }
 
 func readNetState() (netState, error) {
-	state := netState{Tables: map[uint32]bool{unix.RT_TABLE_MAIN: true}, Out: map[string]int{}}
+	state := netState{Out: map[string]int{}, Tables: map[string]map[uint32]bool{
+		"IPv4": {unix.RT_TABLE_MAIN: true}, "IPv6": {unix.RT_TABLE_MAIN: true}}}
 	for family, target := range lookupTargets {
 		out, err := routeLookup(target)
 		if err != nil {
@@ -181,7 +182,7 @@ func readNetState() (netState, error) {
 					table = binary.NativeEndian.Uint32(a.data)
 				}
 			}
-			state.Tables[table] = true
+			state.Tables[name][table] = true
 		}
 	}
 	return state, nil
@@ -264,7 +265,7 @@ func (s netState) cardRoutes() map[string][]string {
 	for _, family := range []string{"IPv4", "IPv6"} {
 		var routes []netRoute
 		for _, r := range s.Routes {
-			if r.Family == family && r.DstLen == 0 && s.Tables[r.Table] {
+			if r.Family == family && r.DstLen == 0 && s.Tables[family][r.Table] {
 				routes = append(routes, r)
 			}
 		}

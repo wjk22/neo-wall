@@ -917,7 +917,7 @@ func (u *ui) listScreen() screen {
 				s.notes = append(s.notes, unique(reasons(g.listeners))...)
 			}
 		}
-		s.notes = append(s.notes, "Host firewall view. Upstream reachability is unknown.", "CONN: established connections right now.")
+		s.notes = append(s.notes, "Host firewall view. Upstream reachability is unknown.", "CONN: established connections at last refresh.")
 		if u.view.ConnError != "" {
 			s.notes = append(s.notes, u.view.ConnError)
 		}
@@ -1130,7 +1130,11 @@ func (u *ui) portRows() []row {
 	for _, g := range groupPorts(u.view.Ports.Listeners) {
 		word, palette := combinedVerdict(g.listeners)
 		count := ""
-		if g.port.Protocol == "tcp" {
+		switch {
+		case g.port.Protocol != "tcp":
+		case u.view.ConnError != "":
+			count = "?"
+		default:
 			count = fmt.Sprint(established(u.view.Connections, g.port))
 		}
 		rows = append(rows, row{ID: "port-group", Key: g.port.String(), Cells: []cell{
@@ -1236,6 +1240,9 @@ func (u *ui) levelScreen(l level) screen {
 			}
 		}
 		rows = append(append(rows, row{Info: true}), u.connectionRows(g.port)...)
+		if slices.ContainsFunc(g.listeners, func(l listener) bool { return l.Published }) {
+			rows = append(rows, row{Info: true, Palette: "dim", Text: "Docker forwards published traffic to the container; those connections are not counted here."})
+		}
 		return screen{rows: rows, keys: keysDetail, notes: []string{"Host firewall view. Upstream reachability is unknown."}}
 	case "nic":
 		var nic *nicView
