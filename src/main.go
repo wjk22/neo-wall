@@ -68,11 +68,11 @@ func dispatch(args []string) error {
 		case "__duo-verified":
 			return verifyDuoAuthentication()
 		case "__ssh-boot-rollback":
-			return rollbackSSHAtBoot()
+			return rollbackSSHAtBoot(false)
 		}
 	}
 	if len(args) == 2 && args[0] == "__rollback" {
-		return rollback(args[1])
+		return rollback(args[1], false)
 	}
 	if len(args) > 0 && args[0] == "install" {
 		if len(args) != 1 {
@@ -121,7 +121,7 @@ func runCommand(command string, admin *sshSession) error {
 	switch command {
 	case "confirm":
 		var notice string
-		notice, err = confirmApply(admin)
+		notice, err = confirmApply(admin, false)
 		if err == nil {
 			fmt.Println(notice)
 		}
@@ -261,18 +261,22 @@ func planCommand(command string, args []string, login loginSession) error {
 	if err != nil {
 		return err
 	}
+	return runPlanCommand(p, login)
+}
+
+func runPlanCommand(p plan, login loginSession) error {
 	fmt.Println(sshSessionText(login, nil))
 	reader := bufio.NewReader(os.Stdin)
 	writePlanPreview(os.Stdout, p)
 	for {
-		fmt.Print("Apply [y], view nft diff [d], or cancel [Enter]? ")
+		fmt.Print("Apply [y], view changes [d], or cancel [Enter]? ")
 		answer, err := answer(reader)
 		if err != nil {
 			return err
 		}
 		switch answer {
 		case "d":
-			fmt.Print(configDiff(p.Before[configPath].Data, p.After[configPath].Data))
+			fmt.Print(p.diff())
 			continue
 		case "y":
 		default:
@@ -294,7 +298,7 @@ func planCommand(command string, args []string, login loginSession) error {
 		fmt.Println("The change will roll back automatically.")
 		return err
 	}
-	notice, err := confirmApply(login.ssh)
+	notice, err := confirmApply(login.ssh, p.PVEHost)
 	if err != nil {
 		return err
 	}

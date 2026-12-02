@@ -17,6 +17,7 @@ const missingPVE = "pmxcfs is not mounted at /etc/pve"
 type pveMembership struct {
 	Node    string `json:"nodename"`
 	Cluster *struct {
+		Nodes   int `json:"nodes"`
 		Quorate int `json:"quorate"`
 	} `json:"cluster"`
 }
@@ -48,6 +49,7 @@ type pveFirewallScope struct {
 type proxmoxView struct {
 	Mode, ReadOnly string
 	Firewall       []pveFirewallScope
+	Membership     pveMembership
 }
 
 func (p hostPlatform) pveName() string {
@@ -59,36 +61,51 @@ func (p hostPlatform) pveName() string {
 	return "Proxmox VE " + terminalText(major)
 }
 
+func readPVEMembership() (pveMembership, error) {
+	mount, err := run(nil, "findmnt", "-n", "-r", "-o", "FSTYPE", "--mountpoint", pveMount)
+	if err != nil || strings.TrimSpace(string(mount)) != "fuse" {
+		return pveMembership{}, errors.New(missingPVE)
+	}
+	data, err := os.ReadFile(filepath.Join(pveMount, ".members"))
+	if err != nil {
+		return pveMembership{}, fmt.Errorf("pmxcfs membership could not be read: %w", err)
+	}
+	membership, err := parsePVEMembership(data)
+	if err != nil {
+		return pveMembership{}, fmt.Errorf("pmxcfs membership could not be read: %w", err)
+	}
+	return membership, nil
+}
+
+func writablePVEMembership() (pveMembership, error) {
+	m, err := readPVEMembership()
+	if err != nil {
+		return m, err
+	}
+	if reason := m.readOnly(); reason != "" {
+		return m, errors.New(reason)
+	}
+	return m, nil
+}
+
 func inspectProxmox(platform hostPlatform) snapshot {
 	host, _ := os.Hostname()
 	pve := &proxmoxView{Mode: platform.pveName()}
 	v := snapshot{Host: "nwall · " + terminalText(host), Proxmox: pve}
-	mount, err := run(nil, "findmnt", "-n", "-r", "-o", "FSTYPE", "--mountpoint", pveMount)
-	if err != nil || strings.TrimSpace(string(mount)) != "fuse" {
-		pve.ReadOnly = missingPVE
-		return v
-	}
-	data, err := os.ReadFile(filepath.Join(pveMount, ".members"))
+	membership, err := readPVEMembership()
 	if err != nil {
-		pve.ReadOnly = "pmxcfs membership could not be read"
+		pve.ReadOnly = displayError(err)
 		return v
 	}
-	membership, err := parsePVEMembership(data)
-	if err != nil {
-		pve.ReadOnly = "pmxcfs membership could not be read: " + displayError(err)
-		return v
-	}
+	pve.Membership = membership
 	pve.ReadOnly = membership.readOnly()
-	pve.Firewall = []pveFirewallScope{
-		{Name: "Cluster-wide", Path: filepath.Join(pveMount, "firewall", "cluster.fw")},
-		{Name: "This node (" + terminalText(membership.Node) + ")", Path: filepath.Join(pveMount, "nodes", membership.Node, "host.fw")},
-	}
-	for i := range pve.Firewall {
-		scope := &pve.Firewall[i]
+	for _, where := range []pveScope{pveCluster, pveNode} {
+		scope := pveFirewallScope{Name: where.label(membership.Node), Path: where.file(membership.Node)}
 		scope.File, err = readFile(scope.Path)
 		if err != nil {
 			scope.Error = displayError(err)
 		}
+		pve.Firewall = append(pve.Firewall, scope)
 	}
 	return v
 }
@@ -97,7 +114,7 @@ func (v proxmoxView) modeLine() string {
 	if v.ReadOnly != "" {
 		return v.Mode + " · read-only · " + v.ReadOnly
 	}
-	return v.Mode + " · Proxmox firewall inspection"
+	return v.Mode + " · nwall manages the Proxmox firewall"
 }
 
 func dispatchProxmox(platform hostPlatform, args []string) error {
@@ -118,8 +135,17 @@ func dispatchProxmox(platform hostPlatform, args []string) error {
 			return install(false)
 		}
 		v := inspectProxmox(platform)
+		if err := inspectPVEHistory(&v); err != nil {
+			return err
+		}
 		fmt.Println(v.Proxmox.modeLine())
 		fmt.Println(v.Host)
+		if line := v.pveRollbackNotice(); line != "" {
+			fmt.Println(line)
+		}
+		if v.Pending != nil {
+			fmt.Printf("Apply pending · %d s remaining\n", remaining(v.Pending))
+		}
 		for _, scope := range v.Proxmox.Firewall {
 			fmt.Printf("%s · %s\n", scope.Name, scope.Path)
 			for _, line := range scope.lines() {
@@ -129,11 +155,85 @@ func dispatchProxmox(platform hostPlatform, args []string) error {
 		return nil
 	case "nat", "ipv6", "flush", "init", "lock":
 		return fmt.Errorf("nwall %s is unavailable in Proxmox mode", command)
-	case "open", "confirm", "__rollback", "__ssh-boot-rollback", "__duo-verified":
-		return errors.New("this build provides read-only Proxmox firewall inspection")
-	default:
-		return fmt.Errorf("unknown command %q. See nwall --help", command)
+	case "open":
+		if len(args) != 2 {
+			return errors.New("usage: nwall open PORT")
+		}
+		service, err := parsePort(args[1])
+		if err != nil {
+			return err
+		}
+		login, err := activeLogin()
+		if err != nil {
+			return err
+		}
+		before, err := readPVEFiles()
+		if err != nil {
+			return err
+		}
+		scope := pveFirewallScope{File: before.Files[pveNode]}
+		if scope.portEnabled(service) {
+			fmt.Printf("%s · %s already has an enabled nwall rule.\n", pveNode.label(before.Node), service)
+			return nil
+		}
+		p, err := newServicePlanForHost("Open a Proxmox firewall port", true)
+		if err != nil {
+			return err
+		}
+		p.setPVE([]pveEdit{{Scope: pveNode, Port: service}}, before)
+		return runPlanCommand(p, login)
+	case "confirm":
+		if len(args) != 1 {
+			return errors.New("usage: nwall confirm")
+		}
+		login, err := activeLogin()
+		if err != nil {
+			return err
+		}
+		notice, err := confirmApply(login.ssh, true)
+		if err == nil {
+			fmt.Println(notice)
+		}
+		return err
+	case "__rollback":
+		if len(args) == 2 {
+			return rollback(args[1], true)
+		}
+	case "__pve-boot-rollback":
+		if len(args) == 1 {
+			return rollbackPVEAtBoot()
+		}
+	case "__ssh-boot-rollback":
+		if len(args) == 1 {
+			return rollbackSSHAtBoot(true)
+		}
+	case "__duo-verified":
+		if len(args) == 1 {
+			return verifyDuoAuthentication()
+		}
 	}
+	return fmt.Errorf("unknown command %q. See nwall --help", command)
+}
+
+func inspectPVEHistory(v *snapshot) error {
+	var err error
+	if v.History, err = historyList(); err != nil {
+		return err
+	}
+	v.Pending, err = currentPending()
+	return err
+}
+
+func (v snapshot) pveRollbackNotice() string {
+	for _, entry := range v.History {
+		if entry.PVE {
+			if entry.Status == "rollback stopped" {
+				return "Rollback stopped after an external Proxmox edit. See the expected and observed configurations in History (" + entry.ID + ")."
+			}
+			break
+		}
+	}
+	return ""
 }
 
 func (s pveFirewallScope) lines() []string {
@@ -167,47 +267,4 @@ func (s pveFirewallScope) lines() []string {
 		return []string{"No firewall overrides"}
 	}
 	return lines
-}
-
-const pveBrowseKeys = "← Tab bar · Shift ← → Switch tab · r refresh · q quit"
-
-func (u *ui) proxmoxScreen() screen {
-	v := u.view.Proxmox
-	s := screen{keys: pveBrowseKeys}
-	if u.tab == tabStatus {
-		s.rows = []row{
-			{Text: v.modeLine(), Info: true},
-			{Text: u.view.Host, Info: true},
-			{Text: "nwall " + buildVersion + " (" + buildHash + ")", Info: true},
-			{ID: "goto", Index: tabFirewall, Text: "Firewall"},
-		}
-		s.keys = "Enter Open the tab · " + s.keys
-		return s
-	}
-	if v.ReadOnly != "" {
-		s.notes = append(s.notes, v.modeLine())
-	}
-	for i, scope := range v.Firewall {
-		s.rows = append(s.rows, row{ID: "pve-scope", Index: i, Text: scope.Name + " · " + scope.Path})
-	}
-	if len(s.rows) > 0 {
-		s.notes = append(s.notes, "Proxmox default · the management IP set allows web UI, console and SSH access.")
-		s.keys = "↑ ↓ Move · Enter Details · " + s.keys
-	}
-	return s
-}
-
-func (u *ui) proxmoxScopeScreen(index int) screen {
-	s := screen{keys: "↑ ↓ Scroll · Esc ← Back · r refresh · q quit"}
-	v := u.view.Proxmox
-	if index >= len(v.Firewall) {
-		s.rows = []row{{Text: v.modeLine(), Info: true}}
-		return s
-	}
-	scope := v.Firewall[index]
-	s.title = scope.Name + " · " + scope.Path
-	for _, line := range scope.lines() {
-		s.rows = append(s.rows, row{Text: line, Info: true})
-	}
-	return s
 }

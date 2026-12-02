@@ -67,6 +67,11 @@ func (p *plan) setFail2ban(request fail2banRequest, login loginSession) error {
 }
 
 func (p *plan) planFail2ban(before fail2banService, request fail2banRequest, login loginSession, portMove bool) error {
+	if !before.Installed {
+		for _, jail := range proxmoxJails {
+			request.Setup = request.Setup || request.Jails[jail.Name]
+		}
+	}
 	if !before.Installed && !request.Setup && len(request.Jails) > 0 {
 		return errors.New("fail2ban is no longer installed. Refresh and try again")
 	}
@@ -118,6 +123,9 @@ func (p *plan) planFail2ban(before fail2banService, request fail2banRequest, log
 				return fmt.Errorf("invalid jail name %q", jail)
 			}
 			edits[jail] = map[string]string{"enabled": strconv.FormatBool(enabled)}
+			if err := p.configureProxmoxJail(jail, edits[jail]); err != nil {
+				return err
+			}
 		}
 
 		sshd := edits["sshd"]
@@ -185,7 +193,9 @@ func (p *plan) planFail2ban(before fail2banService, request fail2banRequest, log
 		}
 	}
 	p.After[fail2banPath] = afterFile
-	if change.Before == change.After && reflect.DeepEqual(beforeFile, afterFile) && reflect.DeepEqual(beforeFile, change.Trial) {
+	filtersChanged := !reflect.DeepEqual(p.Before[pveFilter], p.After[pveFilter]) ||
+		!reflect.DeepEqual(p.Before[pbsFilter], p.After[pbsFilter])
+	if change.Before == change.After && reflect.DeepEqual(beforeFile, afterFile) && reflect.DeepEqual(beforeFile, change.Trial) && !filtersChanged {
 		return nil
 	}
 	if p.Restore != nil && len(notes) == 0 {
@@ -409,6 +419,9 @@ func (p *pending) applyFail2banFinal() error {
 func (p *pending) applyFail2banFile(file savedFile, expect map[string]map[string]string, ports []uint16) error {
 	change := p.Fail2ban
 	if change.After.Installed {
+		if err := writeProxmoxFilters(p.After); err != nil {
+			return err
+		}
 		if err := writeFail2banFile(file); err != nil {
 			return err
 		}
@@ -433,7 +446,7 @@ func (p *pending) applyFail2banFile(file savedFile, expect map[string]map[string
 		return err
 	}
 	if !change.After.Installed {
-		return writeFail2banFile(file)
+		return errors.Join(writeFail2banFile(file), writeProxmoxFilters(p.After))
 	}
 	return nil
 }
@@ -444,7 +457,10 @@ func (p *pending) rollbackFail2ban(atBoot bool) error {
 		if err := setFail2banService(before, atBoot); err != nil {
 			return err
 		}
-		return writeFail2banFile(p.Before[fail2banPath])
+		return errors.Join(writeFail2banFile(p.Before[fail2banPath]), writeProxmoxFilters(p.Before))
+	}
+	if err := writeProxmoxFilters(p.Before); err != nil {
+		return err
 	}
 	if err := writeFail2banFile(p.Before[fail2banPath]); err != nil {
 		return err

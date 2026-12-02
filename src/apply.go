@@ -36,6 +36,8 @@ type plan struct {
 	SSH                   *sshChange
 	Fail2ban              *fail2banChange
 	KeepFirewall          bool
+	PVEHost               bool
+	PVE                   *pvePlan
 }
 
 type pending struct {
@@ -59,6 +61,8 @@ type pending struct {
 	Fail2banLoading       bool
 	KeepFirewall          bool
 	FinalRules            []byte
+	PVEHost               bool
+	PVE                   *pveTrial
 }
 
 func locked(work func() error) error {
@@ -78,7 +82,7 @@ func locked(work func() error) error {
 
 func currentPending() (*pending, error) {
 	var p pending
-	for _, path := range []string{sshPendingPath, pendingPath} {
+	for _, path := range []string{pvePendingPath, sshPendingPath, pendingPath} {
 		err := loadJSON(path, &p)
 		if !errors.Is(err, os.ErrNotExist) {
 			return &p, err
@@ -88,6 +92,9 @@ func currentPending() (*pending, error) {
 }
 
 func (p *pending) path() string {
+	if p.PVE != nil {
+		return pvePendingPath
+	}
 	if p.SSH != nil || p.Fail2ban != nil {
 		return sshPendingPath
 	}
@@ -116,13 +123,19 @@ func bootClock() (int64, error) {
 }
 
 func newServicePlan(summary string) (plan, error) {
-	p := plan{Summary: summary, KeepFirewall: true}
+	return newServicePlanForHost(summary, false)
+}
+
+func newServicePlanForHost(summary string, pve bool) (plan, error) {
+	p := plan{Summary: summary, KeepFirewall: true, PVEHost: pve}
 	var err error
 	if p.Before, err = currentFiles(); err != nil {
 		return p, err
 	}
-	if p.BootBefore, err = bootEnabled(); err != nil {
-		return p, err
+	if !pve {
+		if p.BootBefore, err = bootEnabled(); err != nil {
+			return p, err
+		}
 	}
 	p.After, p.BootAfter = maps.Clone(p.Before), p.BootBefore
 	p.Changes = []string{"The system rolls back after 60 seconds without confirmation"}
@@ -146,6 +159,11 @@ func newPlan(f *firewall, disable *bool, restore *historyEntry, summary string, 
 			p.BootAfter = *restore.BootEnabled
 		}
 		p.After = maps.Clone(restore.Files)
+		for _, path := range []string{pveFilter, pbsFilter} {
+			if _, known := p.After[path]; !known {
+				p.After[path] = before[path]
+			}
+		}
 		p.Changes = append(p.Changes, "Restore "+restore.ID+" · "+restore.Summary)
 	}
 	cfg, err := planBootFile(before[configPath], f, restore)
@@ -392,6 +410,23 @@ func startApply(p plan, login loginSession) (*pending, error) {
 		if err := noPending(); err != nil {
 			return err
 		}
+		if p.PVEHost {
+			if !p.KeepFirewall || p.Firewall != nil || p.IPv6 != nil || p.Restore != nil {
+				return errors.New("a Debian firewall plan cannot run in Proxmox mode")
+			}
+			m, err := writablePVEMembership()
+			if err != nil {
+				return err
+			}
+			if p.PVE != nil {
+				if err := checkPVEState(p.PVE.Before); err != nil {
+					return err
+				}
+			}
+			if err := guardPVEChange(m, p.SSH); err != nil {
+				return err
+			}
+		}
 		now, err := currentFiles()
 		if err != nil {
 			return err
@@ -434,9 +469,17 @@ func startApply(p plan, login loginSession) (*pending, error) {
 				}
 			}
 		}
-		live, err := ownedLive(now[configPath].Data)
-		if err != nil {
-			return err
+		var live []byte
+		var items []nftItem
+		if !p.PVEHost {
+			live, err = ownedLive(now[configPath].Data)
+			if err != nil {
+				return err
+			}
+			items, err = nftRules()
+			if err != nil {
+				return err
+			}
 		}
 		_, previous, _, _ := splitConfig(now[configPath].Data)
 		if p.Firewall != nil && (previous == nil || previous.NAT != p.Firewall.NAT) {
@@ -445,10 +488,6 @@ func startApply(p plan, login loginSession) (*pending, error) {
 					return fmt.Errorf("interface %s is unavailable", name)
 				}
 			}
-		}
-		items, err := nftRules()
-		if err != nil {
-			return err
 		}
 		var sshPorts []uint16
 		if !p.KeepFirewall && (login.remote || p.Firewall.needsSSHPorts()) {
@@ -490,37 +529,44 @@ func startApply(p plan, login loginSession) (*pending, error) {
 				}
 			}
 		}
-		kernel, err := readTuning()
-		if err != nil {
-			return err
-		}
-		original, err := keepOriginal(now, kernel)
-		if err != nil {
-			return err
-		}
-		target, err := proposedTuning(p, kernel, original, dockerMode(items) != "")
-		if err != nil {
-			return err
-		}
-		if p.KeepFirewall {
-			target = kernel
-		}
-		disablingIPv6 := ipv6Disabling(kernel, target)
-		if disablingIPv6 {
-			if login.ssh != nil && login.ssh.Peer.Addr().Is6() {
-				return errors.New("use an IPv4 SSH login or the local console before disabling IPv6")
-			}
-			if err := checkIPv6Off(); err != nil {
+		var target, oldTuning, newTuning tuning
+		if !p.PVEHost {
+			kernel, err := readTuning()
+			if err != nil {
 				return err
 			}
+			original, err := keepOriginal(now, kernel)
+			if err != nil {
+				return err
+			}
+			target, err = proposedTuning(p, kernel, original, dockerMode(items) != "")
+			if err != nil {
+				return err
+			}
+			if p.KeepFirewall {
+				target = kernel
+			}
+			if ipv6Disabling(kernel, target) {
+				if login.ssh != nil && login.ssh.Peer.Addr().Is6() {
+					return errors.New("use an IPv4 SSH login or the local console before disabling IPv6")
+				}
+				if err := checkIPv6Off(); err != nil {
+					return err
+				}
+			}
+			oldTuning, newTuning = tuningChanges(kernel, target)
 		}
-		oldTuning, newTuning := tuningChanges(kernel, target)
-		enabled, err := bootEnabled()
-		if err != nil {
+		if !p.PVEHost {
+			enabled, err := bootEnabled()
+			if err != nil {
+				return err
+			}
+			if enabled != p.BootBefore {
+				return errors.New("nftables.service enablement changed since the preview. Refresh and try again")
+			}
+		}
+		if err := privateDir(statePath); err != nil {
 			return err
-		}
-		if enabled != p.BootBefore {
-			return errors.New("nftables.service enablement changed since the preview. Refresh and try again")
 		}
 		var sshHistory *sshSnapshot
 		if p.SSH != nil {
@@ -535,15 +581,19 @@ func startApply(p plan, login loginSession) (*pending, error) {
 			}
 		}
 		stamp := time.Now().UTC()
-		requiresSSH := !p.KeepFirewall && login.requiresSSH(previous, p.Firewall, sshPorts, len(live) == 0 || isLocked(live))
+		requiresSSH := p.PVE != nil && login.remote ||
+			!p.KeepFirewall && login.requiresSSH(previous, p.Firewall, sshPorts, len(live) == 0 || isLocked(live))
 		if p.SSH != nil {
 			requiresSSH = requiresSSH || login.remote || portMove || p.SSH.RequireDuo
 		}
 		state := &pending{ID: stamp.Format(versionTime),
 			RequiresSSH: requiresSSH, Before: now, After: p.After, OldRules: live, OldTuning: oldTuning, Session: login.ssh,
 			BootBefore: p.BootBefore, BootAfter: p.BootAfter, SSH: p.SSH, KeepFirewall: p.KeepFirewall,
-			Fail2ban: p.Fail2ban}
-		if portMove {
+			Fail2ban: p.Fail2ban, PVEHost: p.PVEHost}
+		if p.PVE != nil {
+			state.PVE = &pveTrial{Expected: p.PVE.Before}
+		}
+		if portMove && !p.KeepFirewall {
 			state.FinalRules = []byte(finalRules)
 		}
 		var fail2banHistory *fail2banService
@@ -562,11 +612,21 @@ func startApply(p plan, login loginSession) (*pending, error) {
 		}
 		if err := writeHistory(historyEntry{ID: state.ID, Time: stamp, User: realUser(),
 			Summary: p.Summary, Status: "pending", Files: p.After, BootEnabled: &p.BootAfter, Tuning: target,
-			SSH: sshHistory, Fail2ban: fail2banHistory}); err != nil {
+			SSH: sshHistory, Fail2ban: fail2banHistory, PVE: p.PVE != nil, Changes: p.Changes}); err != nil {
 			return err
+		}
+		if p.PVE != nil {
+			if err := writePVEHistory(state.ID, "before", p.PVE.Before); err != nil {
+				return errors.Join(err, updateHistory(state.ID, "failed"))
+			}
 		}
 		if err := armRollback(state); err != nil {
 			return errors.Join(err, updateHistory(state.ID, "failed"))
+		}
+		if p.PVE != nil {
+			if err := state.applyPVE(p.PVE.Edits); err != nil {
+				return errors.Join(err, rollbackLocked(state))
+			}
 		}
 		if !p.KeepFirewall {
 			if _, err := run([]byte(runtime), "nft", "-f", "-"); err != nil {
@@ -594,6 +654,16 @@ func startApply(p plan, login loginSession) (*pending, error) {
 			}
 		}
 		state.ReadyTicks, err = uptimeTicks()
+		if err == nil && state.PVE != nil {
+			// The early timer covers interruptions during pvesh writes. Give
+			// the operator the full window once all trial settings are ready.
+			var clock int64
+			clock, err = bootClock()
+			if err == nil {
+				state.Deadline = clock + int64(applyWindow)
+				_, err = run(nil, "systemctl", "restart", rollbackUnit(state.ID)+".timer")
+			}
+		}
 		if err == nil {
 			err = state.save()
 		}
@@ -655,7 +725,11 @@ func armRollback(p *pending) error {
 		return err
 	}
 	p.Deadline = clock + int64(applyWindow)
-	if p.SSH != nil || p.Fail2ban != nil {
+	if p.PVE != nil {
+		if err := armPVEBootRecovery(p); err != nil {
+			return err
+		}
+	} else if p.SSH != nil || p.Fail2ban != nil {
 		if err := armSSHBootRecovery(p); err != nil {
 			return err
 		}
@@ -683,7 +757,11 @@ func removePending(p *pending) error {
 	if err := syncDir(filepath.Dir(p.path())); err != nil {
 		return err
 	}
-	if p.SSH != nil || p.Fail2ban != nil {
+	if p.PVE != nil {
+		if err := clearPVEBootRecovery(); err != nil {
+			return err
+		}
+	} else if p.SSH != nil || p.Fail2ban != nil {
 		if err := clearSSHBootRecovery(); err != nil {
 			return err
 		}
@@ -707,7 +785,7 @@ func cleanTimer(id string) {
 	_, _ = run(nil, "systemctl", "stop", rollbackUnit(id)+".timer")
 }
 
-func confirmApply(admin *sshSession) (string, error) {
+func confirmApply(admin *sshSession, pve bool) (string, error) {
 	var notice string
 	err := locked(func() error {
 		p, err := currentPending()
@@ -717,6 +795,9 @@ func confirmApply(admin *sshSession) (string, error) {
 			}
 			return err
 		}
+		if pve != p.PVEHost || pve && !p.KeepFirewall {
+			return errors.New("pending apply belongs to a different nwall mode")
+		}
 		clock, err := bootClock()
 		if err != nil {
 			return err
@@ -724,7 +805,7 @@ func confirmApply(admin *sshSession) (string, error) {
 		if p.ReadyTicks == 0 || p.Committed || clock >= p.Deadline {
 			return errors.New("this apply is no longer awaiting confirmation")
 		}
-		if p.SSH != nil || p.Fail2ban != nil {
+		if p.PVE != nil || p.SSH != nil || p.Fail2ban != nil {
 			id, err := bootID()
 			if err != nil {
 				return err
@@ -735,6 +816,20 @@ func confirmApply(admin *sshSession) (string, error) {
 		}
 		if !canConfirm(p, admin) || !p.provenDuo(admin) {
 			return errors.New(p.confirmInstruction())
+		}
+		if pve {
+			m, err := writablePVEMembership()
+			if err != nil {
+				return err
+			}
+			if err := guardPVEChange(m, p.SSH); err != nil {
+				return err
+			}
+		}
+		if p.PVE != nil {
+			if err := checkPVEState(p.PVE.Expected); err != nil {
+				return err
+			}
 		}
 		current, err := currentFiles()
 		if err != nil {
@@ -756,10 +851,17 @@ func confirmApply(admin *sshSession) (string, error) {
 			}
 			before = maps.Clone(before)
 			before[fail2banPath] = p.Fail2ban.Trial
+			for _, jail := range proxmoxJails {
+				if file, found := p.After[jail.Filter]; found {
+					before[jail.Filter] = file
+				}
+			}
 		}
 		// Older rollback records predate the fail2ban file.
-		if _, known := before[fail2banPath]; !known {
-			delete(current, fail2banPath)
+		for _, path := range []string{fail2banPath, pveFilter, pbsFilter} {
+			if _, known := before[path]; !known {
+				delete(current, path)
+			}
 		}
 		if !reflect.DeepEqual(current, before) {
 			return errors.New("configuration changed while this apply was pending")
@@ -769,21 +871,25 @@ func confirmApply(admin *sshSession) (string, error) {
 				return err
 			}
 		}
-		enabled, err := bootEnabled()
-		if err != nil {
-			return err
+		if !p.PVEHost {
+			enabled, err := bootEnabled()
+			if err != nil {
+				return err
+			}
+			if enabled != p.BootBefore {
+				return errors.New("nftables.service enablement changed while this apply was pending")
+			}
+			p.WritingDisk = true
+			p.BootChanged = p.BootBefore != p.BootAfter
 		}
-		if enabled != p.BootBefore {
-			return errors.New("nftables.service enablement changed while this apply was pending")
-		}
-		p.WritingDisk = true
-		p.BootChanged = p.BootBefore != p.BootAfter
 		if err := p.save(); err != nil {
 			return err
 		}
 		fail := func(err error) error { return errors.Join(err, rollbackLocked(p)) }
-		if err := p.After.writeChanges(p.Before); err != nil {
-			return fail(err)
+		if p.WritingDisk {
+			if err := p.After.writeChanges(p.Before); err != nil {
+				return fail(err)
+			}
 		}
 		if p.BootChanged {
 			if err := setBootEnabled(p.BootAfter); err != nil {
@@ -825,6 +931,9 @@ func confirmApply(admin *sshSession) (string, error) {
 }
 
 func confirmationNotice(p *pending, admin *sshSession) string {
+	if p.PVE != nil {
+		return "Proxmox firewall changes confirmed."
+	}
 	if admin == nil || p.Session == nil && !p.RequiresSSH {
 		return "Applied and saved for boot. SSH was not tested."
 	}
@@ -852,7 +961,7 @@ func (p *pending) confirmInstruction() string {
 	return "open a new non-loopback SSH login and run sudo nwall confirm from that login"
 }
 
-func rollback(id string) error {
+func rollback(id string, pve bool) error {
 	return locked(func() error {
 		p, err := currentPending()
 		if err != nil || p == nil {
@@ -860,6 +969,18 @@ func rollback(id string) error {
 		}
 		if p.ID != id {
 			return nil
+		}
+		if pve != p.PVEHost || pve && !p.KeepFirewall {
+			return errors.New("pending rollback belongs to a different nwall mode")
+		}
+		if p.PVE != nil && p.ReadyTicks != 0 && !p.Committed {
+			now, err := bootClock()
+			if err != nil {
+				return err
+			}
+			if now < p.Deadline {
+				return nil // The restarted timer owns the new confirmation deadline.
+			}
 		}
 		return rollbackLocked(p)
 	})
@@ -892,7 +1013,14 @@ func rollbackLocked(p *pending) error {
 	if err != nil {
 		return err // Leave the rollback service enough state to retry.
 	}
-	return finishPending(p, "rolled back")
+	status := "rolled back"
+	if p.PVE != nil {
+		status, err = p.rollbackPVE()
+		if err != nil {
+			return err
+		}
+	}
+	return finishPending(p, status)
 }
 
 func finishPending(p *pending, status string) error {

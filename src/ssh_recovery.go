@@ -39,38 +39,46 @@ func armSSHBootRecovery(p *pending) error {
 		return err
 	}
 	p.BootID = id
-	previous, err := readFile(sshBootUnit)
+	return writeRecoveryUnit(sshBootUnit, sshBootLink, sshBootService)
+}
+
+func writeRecoveryUnit(unit, link string, data []byte) error {
+	previous, err := readFile(unit)
 	if err != nil {
 		return err
 	}
-	if previous.Present && !bytes.Equal(previous.Data, sshBootService) {
-		return fmt.Errorf("another unit exists at %s", sshBootUnit)
+	if previous.Present && !bytes.Equal(previous.Data, data) {
+		return fmt.Errorf("another unit exists at %s", unit)
 	}
-	if err := os.MkdirAll(filepath.Dir(sshBootLink), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
 		return err
 	}
-	if target, err := os.Readlink(sshBootLink); err == nil {
-		if target != sshBootUnit {
-			return fmt.Errorf("another link exists at %s", sshBootLink)
+	if target, err := os.Readlink(link); err == nil {
+		if target != unit {
+			return fmt.Errorf("another link exists at %s", link)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := atomicFile(sshBootUnit, sshBootService, 0644); err != nil {
+	if err := atomicFile(unit, data, 0644); err != nil {
 		return err
 	}
-	if err := os.Symlink(sshBootUnit, sshBootLink); err != nil && !errors.Is(err, os.ErrExist) {
-		return errors.Join(err, clearSSHBootRecovery())
+	if err := os.Symlink(unit, link); err != nil && !errors.Is(err, os.ErrExist) {
+		return errors.Join(err, removeRecoveryUnit(unit, link))
 	}
-	if err := syncDir(filepath.Dir(sshBootLink)); err != nil {
-		return errors.Join(err, clearSSHBootRecovery())
+	if err := syncDir(filepath.Dir(link)); err != nil {
+		return errors.Join(err, removeRecoveryUnit(unit, link))
 	}
 	return nil
 }
 
 func clearSSHBootRecovery() error {
+	return removeRecoveryUnit(sshBootUnit, sshBootLink)
+}
+
+func removeRecoveryUnit(unit, link string) error {
 	var result error
-	for _, path := range []string{sshBootLink, sshBootUnit} {
+	for _, path := range []string{link, unit} {
 		if err := os.Remove(path); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				result = errors.Join(result, err)
@@ -98,7 +106,7 @@ func removeNewDuoSecret(id string) error {
 	return syncDir(duoDir)
 }
 
-func rollbackSSHAtBoot() error {
+func rollbackSSHAtBoot(pve bool) error {
 	return locked(func() error {
 		var p pending
 		if err := loadJSON(sshPendingPath, &p); err != nil {
@@ -109,6 +117,9 @@ func rollbackSSHAtBoot() error {
 		}
 		if p.SSH == nil && p.Fail2ban == nil || p.BootID == "" {
 			return errors.New("invalid service rollback record")
+		}
+		if pve != p.PVEHost || pve && !p.KeepFirewall {
+			return errors.New("pending service recovery belongs to a different nwall mode")
 		}
 		id, err := bootID()
 		if err != nil || id == p.BootID {

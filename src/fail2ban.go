@@ -41,6 +41,7 @@ type fail2banJail struct {
 	Paths, Missing, Actions    []string
 	Retries, Findtime, Bantime int
 	Bans                       []fail2banBan
+	Bundled                    bool
 }
 
 type fail2banView struct {
@@ -93,6 +94,7 @@ func inspectFail2ban() fail2banView {
 	}
 	v := fail2banView{Service: &service}
 	if !service.Installed {
+		v.addProxmoxJails()
 		return v
 	}
 	mode := "config"
@@ -102,6 +104,7 @@ func inspectFail2ban() fail2banView {
 	if err := fail2banRead(&v, mode); err != nil {
 		v.Error = displayError(err)
 	}
+	v.addProxmoxJails()
 	slices.SortFunc(v.Jails, func(a, b fail2banJail) int {
 		if a.Active != b.Active {
 			if a.Active {
@@ -111,6 +114,12 @@ func inspectFail2ban() fail2banView {
 		}
 		if a.Enabled != b.Enabled {
 			if a.Enabled {
+				return -1
+			}
+			return 1
+		}
+		if a.Bundled != b.Bundled {
+			if a.Bundled {
 				return -1
 			}
 			return 1

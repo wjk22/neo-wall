@@ -12,7 +12,7 @@ import (
 )
 
 var managedPaths = []string{configPath, ipv6Path, forwardPath}
-var historyPaths = append(slices.Clone(managedPaths), fail2banPath)
+var historyPaths = append(slices.Clone(managedPaths), fail2banPath, pveFilter, pbsFilter)
 
 type files map[string]savedFile
 
@@ -50,6 +50,24 @@ type historyEntry struct {
 	Files                     files            `json:"-"`
 	SSH                       *sshSnapshot     `json:",omitempty"`
 	Fail2ban                  *fail2banService `json:",omitempty"`
+	PVE                       bool             `json:",omitempty"`
+	Changes                   []string         `json:",omitempty"`
+	ProxmoxFilters            bool             `json:",omitempty"`
+}
+
+func writePVEHistory(id, stage string, snapshot pveFiles) error {
+	dir := filepath.Join(historyPath, id, stage)
+	if err := privateDir(dir); err != nil {
+		return err
+	}
+	for _, scope := range []pveScope{pveCluster, pveNode} {
+		f := snapshot.Files[scope]
+		// Archive only. Proxmox mutations use pvesh.
+		if err := f.write(filepath.Join(dir, filepath.Base(scope.file(snapshot.Node)))); err != nil {
+			return err
+		}
+	}
+	return syncDir(dir)
 }
 
 func saveJSON(path string, value any) error {
@@ -80,6 +98,9 @@ func writeHistory(entry historyEntry) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
+	_, pveKnown := entry.Files[pveFilter]
+	_, pbsKnown := entry.Files[pbsFilter]
+	entry.ProxmoxFilters = pveKnown && pbsKnown
 	for _, path := range historyPaths {
 		f := entry.Files[path]
 		if f.Present {
@@ -143,6 +164,9 @@ func readHistory(id string) (historyEntry, error) {
 	}
 	entry.Files = make(files, len(historyPaths))
 	for _, path := range historyPaths {
+		if !entry.ProxmoxFilters && (path == pveFilter || path == pbsFilter) {
+			continue
+		}
 		f, err := readFile(filepath.Join(dir, filepath.Base(path)))
 		if err != nil {
 			return entry, err

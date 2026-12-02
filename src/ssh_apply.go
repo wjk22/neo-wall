@@ -83,7 +83,24 @@ func sshPAMOriginal(before sshSnapshot, settings sshSettings) (savedFile, error)
 }
 
 func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
+	return newSSHPlanForHost(request, login, false)
+}
+
+func newSSHPlanForHost(request sshRequest, login loginSession, pve bool) (plan, error) {
 	var p plan
+	if pve {
+		m, err := writablePVEMembership()
+		if err != nil {
+			return p, err
+		}
+		cluster, err := configuredPVECluster()
+		if err != nil {
+			return p, err
+		}
+		if err := guardPVESSHRequest(cluster || m.Cluster != nil && m.Cluster.Nodes > 1, request); err != nil {
+			return p, err
+		}
+	}
 	before, err := readSSHSnapshot()
 	if err != nil {
 		return p, err
@@ -215,7 +232,7 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 	if len(creds) != 0 {
 		change.NewCredential, change.credential = settings.Duo, creds
 	}
-	if request.Port != 0 {
+	if request.Port != 0 && !pve {
 		saved, err := readSavedFirewall()
 		if err != nil {
 			return p, err
@@ -227,9 +244,19 @@ func newSSHPlan(request sshRequest, login loginSession) (plan, error) {
 			return p, err
 		}
 	} else {
-		p, err = newServicePlan(summary)
+		p, err = newServicePlanForHost(summary, pve)
 		if err != nil {
 			return p, err
+		}
+	}
+	if pve {
+		p.PVEHost = true
+		if request.Port != 0 {
+			before, err := readPVEFiles()
+			if err != nil {
+				return p, err
+			}
+			p.setPVE([]pveEdit{{Scope: pveNode, Port: port{"tcp", request.Port}}}, before)
 		}
 	}
 	p.attachSSH(change, login)

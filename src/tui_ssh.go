@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -81,7 +82,7 @@ func (u *ui) prepareSSH(request sshRequest) tea.Cmd {
 	u.busy = true
 	request.Fail2ban = u.fail2ban
 	return func() tea.Msg {
-		p, err := newSSHPlan(request, u.login)
+		p, err := newSSHPlanForHost(request, u.login, u.platform.PVEVersion != "")
 		if request.Duo != nil {
 			*request.Duo = duoCredentials{}
 		}
@@ -90,10 +91,13 @@ func (u *ui) prepareSSH(request sshRequest) tea.Cmd {
 }
 
 func (p plan) diff() string {
-	if p.SSH == nil && p.Fail2ban == nil {
+	if p.PVE == nil && p.SSH == nil && p.Fail2ban == nil {
 		return configDiff(p.Before[configPath].Data, p.After[configPath].Data)
 	}
 	var b strings.Builder
+	if p.PVE != nil {
+		b.WriteString(pvePreview(p.PVE))
+	}
 	b.WriteString(udiff.Unified("current "+configPath, "proposed "+configPath,
 		string(p.Before[configPath].Data), string(p.After[configPath].Data)))
 	if p.SSH != nil {
@@ -197,6 +201,30 @@ func (u *ui) sshActions(key string) []row {
 		return nil
 	}
 	action := func(id, text string) []row { return []row{{Info: true}, {ID: id, Text: text}} }
+	if pve := u.view.Proxmox; pve != nil {
+		if pve.ReadOnly != "" {
+			return []row{{Text: pve.modeLine(), Info: true}}
+		}
+		if pve.Membership.Cluster != nil && pve.Membership.Cluster.Nodes > 1 {
+			blocked := func(reason string) row { return row{Text: reason, Info: true} }
+			switch key {
+			case "port":
+				return []row{blocked(pveSSHPortReason)}
+			case "root":
+				label := "Require a key for root"
+				if s.RootKeys {
+					label = "Allow root passwords"
+				}
+				return append([]row{blocked(pveSSHRootReason)}, action("sshd-root", label)...)
+			case "duo":
+				rows := []row{blocked(pveSSHDuoReason)}
+				if s.ManagedDuo {
+					rows = append(rows, action("sshd-duo", "Turn Duo off")...)
+				}
+				return rows
+			}
+		}
+	}
 	switch key {
 	case "port":
 		return action("sshd-port", "Move SSH to another port…")
@@ -411,6 +439,14 @@ func loadHistoryDetail(id string, entries []historyEntry) tea.Cmd {
 	return func() tea.Msg {
 		var d historyDetail
 		next, err := readHistory(id)
+		if err == nil && next.PVE {
+			d.changes = slices.Clone(next.Changes)
+			d.diff, err = pveHistoryDiff(next)
+			if err != nil {
+				d.err = displayError(err)
+			}
+			return historyDetailMsg{id, d}
+		}
 		if err == nil && base == "" {
 			d.changes = []string{"The configuration before nwall's first apply"}
 			return historyDetailMsg{id, d}
@@ -450,6 +486,33 @@ func loadHistoryDetail(id string, entries []historyEntry) tea.Cmd {
 		d.changes, d.diff = historyChanges(prev, next), historyDiff(prev, next)
 		return historyDetailMsg{id, d}
 	}
+}
+
+func pveHistoryDiff(entry historyEntry) (string, error) {
+	left, right := "before", "after"
+	if entry.Status == "rollback stopped" {
+		left, right = "expected", "observed"
+	}
+	dir := filepath.Join(historyPath, entry.ID)
+	if _, err := os.Stat(filepath.Join(dir, right)); err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	var diff strings.Builder
+	for _, file := range []string{"cluster.fw", "host.fw"} {
+		x, err := readFile(filepath.Join(dir, left, file))
+		if err != nil {
+			return "", err
+		}
+		y, err := readFile(filepath.Join(dir, right, file))
+		if err != nil {
+			return "", err
+		}
+		diff.WriteString(udiff.Unified(left+"/"+file, right+"/"+file, string(x.Data), string(y.Data)))
+	}
+	return diff.String(), nil
 }
 
 // historyChanges compares a version with the confirmed version before it.
@@ -551,6 +614,9 @@ func historyDiff(prev, next historyEntry) string {
 }
 
 func fail2banDiff(before, after files) string {
-	return udiff.Unified("before "+fail2banPath, "after "+fail2banPath,
-		string(before[fail2banPath].Data), string(after[fail2banPath].Data))
+	var diff strings.Builder
+	for _, path := range []string{fail2banPath, pveFilter, pbsFilter} {
+		diff.WriteString(udiff.Unified("before "+path, "after "+path, string(before[path].Data), string(after[path].Data)))
+	}
+	return diff.String()
 }

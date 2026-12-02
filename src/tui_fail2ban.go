@@ -77,7 +77,7 @@ func (u *ui) fail2banList() screen {
 		}
 		s.rows = append(s.rows, row{ID: "fail2ban-setup", Text: text, Palette: palette})
 	}
-	if v.Service.Installed && len(v.Jails) > 0 {
+	if len(v.Jails) > 0 {
 		logWidth := min(38, max(21, u.width-61))
 		columns := func(name, state, source, count, rule, stateColor, sourceColor string) []cell {
 			return []cell{{text: name, width: 14}, {text: state, width: 5, palette: stateColor},
@@ -349,6 +349,10 @@ func (u *ui) fail2banBanScreen(address, keys string) screen {
 }
 
 func (u *ui) unbanRow(r row) tea.Cmd {
+	if u.view.Proxmox != nil && u.view.Proxmox.ReadOnly != "" {
+		u.err = u.view.Proxmox.modeLine()
+		return nil
+	}
 	if r.ID != "fail2ban-ban" && r.ID != "fail2ban-unban" {
 		return nil
 	}
@@ -358,6 +362,11 @@ func (u *ui) unbanRow(r row) tea.Cmd {
 	}
 	u.busy = true
 	return func() tea.Msg {
+		if u.platform.PVEVersion != "" {
+			if _, err := writablePVEMembership(); err != nil {
+				return viewMsg{err: err}
+			}
+		}
 		if err := unban(jail, r.Key); err != nil {
 			return viewMsg{err: err}
 		}

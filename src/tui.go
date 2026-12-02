@@ -76,6 +76,7 @@ type ui struct {
 	sshErr        error
 	view          snapshot
 	draft         firewall
+	pveEdits      []pveEdit
 	ipv6          *bool
 	fail2ban      fail2banRequest
 	banDetail     banDetailMsg
@@ -120,7 +121,11 @@ func newUI(login loginSession, sshErr error) *ui {
 func (u *ui) getView(reload bool, notice string) tea.Cmd {
 	return func() tea.Msg {
 		if u.platform.PVEVersion != "" {
-			return viewMsg{view: inspectProxmox(u.platform), notice: notice, reloadSettings: reload}
+			v := inspectProxmox(u.platform)
+			v.SSH = inspectSSH()
+			v.Fail2ban = inspectFail2ban()
+			err := inspectPVEHistory(&v)
+			return viewMsg{view: v, err: err, notice: notice, reloadSettings: reload}
 		}
 		v, err := inspect()
 		if err == nil {
@@ -163,14 +168,17 @@ func (u *ui) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.notice != "" {
 			u.notice = msg.notice
 		}
-		if msg.reloadSettings && u.platform.PVEVersion == "" {
+		if msg.reloadSettings {
 			u.ipv6 = nil
 			u.fail2ban = fail2banRequest{}
-			var relay relayView
-			if u.view.Pending == nil {
-				relay = u.view.Docker.Relay
+			u.pveEdits = nil
+			if u.platform.PVEVersion == "" {
+				var relay relayView
+				if u.view.Pending == nil {
+					relay = u.view.Docker.Relay
+				}
+				u.draft = firewallProposal(u.live(), u.login.ssh, relay)
 			}
-			u.draft = firewallProposal(u.live(), u.login.ssh, relay)
 			if priorPending && u.view.Pending == nil && msg.notice == "" {
 				u.notice = "Apply is no longer pending. Check History for its outcome."
 			}
@@ -270,15 +278,15 @@ func (u *ui) switchTab(step int) {
 	for len(u.levels) > 0 {
 		u.pop()
 	}
-	count := len(u.tabs())
-	u.tab, u.tabFocus = (u.tab+step+count)%count, false
+	u.tab, u.tabFocus = u.nextTab(step), false
 }
 
-func (u *ui) tabs() []string {
+func (u *ui) nextTab(step int) int {
 	if u.platform.PVEVersion != "" {
-		return tabs[:2]
+		i := slices.Index(pveTabs, u.tab)
+		return pveTabs[(i+step+len(pveTabs))%len(pveTabs)]
 	}
-	return tabs
+	return (u.tab + step + len(tabs)) % len(tabs)
 }
 
 func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
@@ -306,10 +314,7 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	case lower == "q":
 		return tea.Quit
 	case lower == "v":
-		if u.platform.PVEVersion == "" {
-			return u.openChanges()
-		}
-		return nil
+		return u.openChanges()
 	case lower == "a" && u.kind() == "preview":
 		return u.levelAction(row{ID: "apply-now"}, true)
 	}
@@ -333,9 +338,9 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	if u.tabFocus {
 		switch key {
 		case "left":
-			u.tab = (u.tab + len(u.tabs()) - 1) % len(u.tabs())
+			u.tab = u.nextTab(-1)
 		case "right":
-			u.tab = (u.tab + 1) % len(u.tabs())
+			u.tab = u.nextTab(1)
 		case "down", "enter":
 			u.tabFocus = false
 		}
@@ -392,7 +397,7 @@ func (u *ui) key(msg tea.KeyPressMsg) tea.Cmd {
 	if lower == "u" && sel >= 0 && u.kind() == "fail2ban-jail" {
 		return u.unbanRow(s.rows[sel])
 	}
-	if key == "space" && sel >= 0 && slices.Contains([]string{"docker-toggle", "docker-remove", "relay-toggle"}, s.rows[sel].ID) {
+	if key == "space" && sel >= 0 && slices.Contains([]string{"docker-toggle", "docker-remove", "relay-toggle", "pve-option", "pve-port-toggle"}, s.rows[sel].ID) {
 		return u.levelAction(s.rows[sel], true)
 	}
 	if (key == "enter" || key == "right") && sel >= 0 {
@@ -418,7 +423,7 @@ func (u *ui) openChanges() tea.Cmd {
 // and the read-only detail views.
 func (u *ui) browsing() bool {
 	switch u.kind() {
-	case "", "port", "nic", "ssh", "history", "history-diff", "fail2ban-jail", "fail2ban-ban",
+	case "", "port", "nic", "ssh", "history", "history-diff", "pve-scope", "pve-config", "fail2ban-jail", "fail2ban-ban",
 		"docker-container", "docker-network", "docker-port", "relay-port":
 		return true
 	}
@@ -476,8 +481,12 @@ func clampSel(rows []row, sel int) int {
 func (u *ui) listKey(key string, s screen) tea.Cmd {
 	switch key {
 	case "o":
-		if u.platform.PVEVersion == "" && u.tab == tabFirewall && u.view.Pending == nil {
-			u.edit(row{ID: "port", Index: -1}, "")
+		if u.tab == tabFirewall && u.view.Pending == nil {
+			if u.platform.PVEVersion != "" {
+				u.pveAction(row{ID: "pve-open", Index: int(pveNode)}, true)
+			} else {
+				u.edit(row{ID: "port", Index: -1}, "")
+			}
 		}
 	case "l":
 		if u.platform.PVEVersion == "" && u.tab == tabFirewall && u.view.Pending == nil {
@@ -505,6 +514,9 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 		if opens {
 			u.push(level{kind: "pve-scope", index: r.Index, sel: -1})
 		}
+		return nil
+	case "pve-open":
+		u.pveAction(r, key == "enter")
 		return nil
 	case "pending":
 		if opens {
@@ -648,6 +660,9 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 // level but never changes anything; only Enter acts.
 func (u *ui) levelAction(r row, enter bool) tea.Cmd {
 	switch r.ID {
+	case "pve-config", "pve-option", "pve-open", "pve-port-toggle":
+		u.pveAction(r, enter)
+		return nil
 	case "docker-port":
 		u.push(level{kind: r.ID, key: r.Key, index: r.Index, sel: -1})
 		return nil
@@ -724,7 +739,7 @@ func (u *ui) levelAction(r row, enter bool) tea.Cmd {
 			u.pop()
 			u.busy = true
 			return func() tea.Msg {
-				notice, err := confirmApply(u.login.ssh)
+				notice, err := confirmApply(u.login.ssh, u.platform.PVEVersion != "")
 				if err != nil {
 					return viewMsg{err: err}
 				}
@@ -798,6 +813,12 @@ func (u *ui) editKey(key, value string) tea.Cmd {
 	case "enter":
 		if u.field.ID == "sshd-port" || strings.HasPrefix(u.field.ID, "duo-") {
 			return u.finishSSHEdit()
+		}
+		if u.field.ID == "pve-port" {
+			if err := u.finishPVEPort(); err != nil {
+				u.err = displayError(err)
+			}
+			return nil
 		}
 		if err := u.finishEdit(); err != nil {
 			u.err = err.Error()
@@ -930,6 +951,13 @@ func (u *ui) prepare(restore string) tea.Cmd {
 		u.err = displayError(u.sshErr)
 		return nil
 	}
+	if u.platform.PVEVersion != "" {
+		if restore != "" {
+			u.err = "Use the Proxmox firewall controls to make a new change."
+			return nil
+		}
+		return u.preparePVE()
+	}
 	if u.view.Pending != nil {
 		u.push(level{kind: "confirm", sel: -1})
 		return nil
@@ -938,6 +966,12 @@ func (u *ui) prepare(restore string) tea.Cmd {
 	draft, disabled, fail2ban, relay := u.draft, u.ipv6, u.fail2ban, u.view.Docker.Relay
 	hasFail2banChanges := fail2ban.Setup || len(fail2ban.Jails) > 0
 	onlyFail2ban := hasFail2banChanges && disabled == nil && len(firewallChanges(u.live(), &draft)) == 0
+	if _, bundled := fail2ban.Jails["nwall-pbs"]; bundled && u.view.PBS && u.tab == tabFail2ban && disabled == nil {
+		// Enabling the PBS jail on a new host must not activate nwall's
+		// proposed default-deny firewall and cut off the web interface.
+		automatic := firewallProposal(u.live(), u.login.ssh, relay)
+		onlyFail2ban = len(firewallChanges(&automatic, &draft)) == 0
+	}
 	return func() tea.Msg {
 		if restore != "" {
 			entry, err := readHistory(restore)
@@ -1038,7 +1072,7 @@ func (u *ui) pendingRows() []row {
 }
 
 func (u *ui) listScreen() screen {
-	if u.view.Proxmox != nil {
+	if u.view.Proxmox != nil && (u.tab == tabStatus || u.tab == tabFirewall) {
 		return u.proxmoxScreen()
 	}
 	var s screen
@@ -1366,7 +1400,10 @@ func historyPalette(status string) string {
 
 func (u *ui) levelScreen(l level) screen {
 	if l.kind == "pve-scope" {
-		return u.proxmoxScopeScreen(l.index)
+		return u.proxmoxScopeScreen(l.index, false)
+	}
+	if l.kind == "pve-config" {
+		return u.proxmoxScopeScreen(l.index, true)
 	}
 	keysDetail := "↑ ↓ Scroll · Esc Back · Shift ← → Switch tab · r refresh · q quit"
 	keysActions := "↑ ↓ Move · Enter Select · Esc Back · Shift ← → Switch tab · r refresh · q quit"
@@ -1533,7 +1570,14 @@ func (u *ui) levelScreen(l level) screen {
 		return u.historyScreen(l.key, keysActions)
 	case "history-diff":
 		d := u.history[l.key]
-		return screen{title: "Diff to the version before", rows: diffRows(d.diff), sel: -2, keys: "↑ ↓ Scroll · Esc Back"}
+		title := "Diff to the version before"
+		for _, h := range u.view.History {
+			if h.ID == l.key && h.Status == "rollback stopped" {
+				title = "Expected and observed Proxmox configuration"
+				break
+			}
+		}
+		return screen{title: title, rows: diffRows(d.diff), sel: -2, keys: "↑ ↓ Scroll · Esc Back"}
 	case "open-port", "forward-item":
 		return u.itemScreen(l)
 	case "edit":
@@ -1542,6 +1586,7 @@ func (u *ui) levelScreen(l level) screen {
 			"port": "Open port (443 or 443/udp)", "forward": "Forward (8443/tcp 192.0.2.10:443)",
 			"sshd-port": "New SSH port", "duo-integration": "Duo integration key",
 			"duo-secret": "Duo secret key", "duo-host": "Duo API hostname",
+			"pve-port": u.field.Key + " · Open port (443 or 443/udp)",
 		}
 		input := string(u.buffer[:u.cursor]) + "▏" + string(u.buffer[u.cursor:])
 		if u.field.ID == "duo-secret" {
@@ -1664,9 +1709,15 @@ func (u *ui) historyScreen(id string, keys string) screen {
 	}
 	rows = append(rows, row{Info: true})
 	if ok && d.diff != "" {
-		rows = append(rows, row{ID: "history-diff", Key: id, Text: "Show the diff"})
+		title := "Show the diff"
+		if entry.Status == "rollback stopped" {
+			title = "Show expected and observed configurations"
+		}
+		rows = append(rows, row{ID: "history-diff", Key: id, Text: title})
 	}
-	rows = append(rows, row{ID: "restore", Key: id, Text: "Restore this version…"})
+	if u.platform.PVEVersion == "" && !entry.PVE {
+		rows = append(rows, row{ID: "restore", Key: id, Text: "Restore this version…"})
+	}
 	return screen{rows: rows, keys: keys}
 }
 
@@ -1717,11 +1768,13 @@ func (u *ui) trying() bool {
 // the draft: the firewall changes and the IPv6 switch. The preview's fixed
 // notes, such as the 60-second rollback, are not changes and do not count.
 func (u *ui) draftChanges() int {
-	if !u.loaded || u.view.Pending != nil || u.platform.PVEVersion != "" {
+	if !u.loaded || u.view.Pending != nil {
 		return 0
 	}
-	draft := u.draft
-	n := len(firewallChanges(u.live(), &draft))
+	n := len(u.pveEdits)
+	if u.platform.PVEVersion == "" {
+		n += len(firewallChanges(u.live(), &u.draft))
+	}
 	if u.ipv6 != nil {
 		n++
 	}
@@ -1848,7 +1901,10 @@ func (u *ui) View() tea.View {
 	gap := max(2, u.width-ansi.StringWidth(left)-ansi.StringWidth(status)-1)
 	topBar := left + strings.Repeat(" ", gap) + status
 	tabLine := ""
-	for i, name := range u.tabs() {
+	for i, name := range tabs {
+		if u.platform.PVEVersion != "" && !slices.Contains(pveTabs, i) {
+			continue
+		}
 		switch {
 		case i == u.tab && u.tabFocus:
 			tabLine += color("selected", "›"+name+"‹")
