@@ -16,6 +16,7 @@ type nicView struct {
 type snapshot struct {
 	Host, FirewallStatus string
 	Firewall             *firewall
+	PBS                  bool
 	IPv6, Forwarding     bool
 	Ports                portView
 	Docker               dockerView
@@ -37,6 +38,7 @@ func inspect() (snapshot, error) {
 	var v snapshot
 	host, _ := os.Hostname()
 	v.Host = "nwall · " + terminalText(host)
+	v.PBS = packageInstalled("proxmox-backup-server")
 	cfg, err := readFile(configPath)
 	if err != nil {
 		return v, err

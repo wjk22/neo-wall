@@ -41,11 +41,15 @@ func checkPlatform() error {
 	if _, err := os.Stat("/usr/sbin/pve-firewall"); err == nil {
 		return errors.New("nwall does not run on Proxmox hosts with pve-firewall")
 	}
-	pkg, _ := run(nil, "dpkg-query", "-W", "-f=${db:Status-Status}", "pve-firewall")
-	if strings.TrimSpace(string(pkg)) == "installed" {
+	if packageInstalled("pve-firewall") {
 		return errors.New("nwall does not run on Proxmox hosts with pve-firewall")
 	}
 	return nil
+}
+
+func packageInstalled(name string) bool {
+	status, err := run(nil, "dpkg-query", "-W", "-f=${db:Status-Status}", name)
+	return err == nil && strings.TrimSpace(string(status)) == "installed"
 }
 
 func run(input []byte, name string, args ...string) ([]byte, error) {

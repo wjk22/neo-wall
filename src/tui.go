@@ -15,6 +15,8 @@ import (
 
 var tabs = []string{"Status", "Firewall", "Network", "Ports", "SSH", "fail2ban", "Docker", "History"}
 
+var pbsHTTPS = port{"tcp", 8007}
+
 const (
 	tabStatus = iota
 	tabFirewall
@@ -556,6 +558,20 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 		} else {
 			u.toggleRelay(r.Key)
 		}
+	case "pbs-port":
+		if key != "right" {
+			if i := slices.Index(u.draft.Ports, pbsHTTPS); i >= 0 {
+				u.draft.Ports = without(u.draft.Ports, i)
+			} else {
+				at := len(u.draft.Ports)
+				if current := u.live(); current != nil {
+					if i := slices.Index(current.Ports, pbsHTTPS); i >= 0 {
+						at = min(at, i)
+					}
+				}
+				u.draft.Ports = slices.Insert(u.draft.Ports, at, pbsHTTPS)
+			}
+		}
 	case "ssh-port":
 		if opens {
 			u.edit(r, fmt.Sprint(u.draft.SSHPort))
@@ -1077,7 +1093,15 @@ func (u *ui) firewallRows() []row {
 		setting("ping", "Allow ping", onOff(d.Ping), changed(func(f firewall) bool { return f.Ping == d.Ping }), 0),
 	}
 	for i, p := range d.Ports {
+		if u.view.PBS && p == pbsHTTPS {
+			continue
+		}
 		rows = append(rows, setting("port", "Open port", p.String(), changed(func(f firewall) bool { return slices.Contains(f.Ports, p) }), i))
+	}
+	if u.view.PBS {
+		enabled := slices.Contains(d.Ports, pbsHTTPS)
+		rows = append(rows, setting("pbs-port", "Open port · "+onOff(enabled), "Proxmox Backup · 8007",
+			changed(func(f firewall) bool { return slices.Contains(f.Ports, pbsHTTPS) == enabled }), 0))
 	}
 	for _, rule := range d.Relay {
 		label := "Open port · " + onOff(rule.Enabled)

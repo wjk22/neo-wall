@@ -102,6 +102,45 @@ func rowText(r row) string {
 	return text
 }
 
+func TestPBSFirewallPort(t *testing.T) {
+	u := testUI()
+	u.tab = tabFirewall
+	const label = "Proxmox Backup · 8007"
+	named := func() int {
+		count := 0
+		for _, r := range u.firewallRows() {
+			if strings.Contains(rowText(r), label) {
+				count++
+			}
+		}
+		return count
+	}
+	if named() != 0 {
+		t.Fatal("PBS entry appeared on ordinary Debian")
+	}
+	u.view.PBS = true
+	if named() != 1 || slices.Contains(u.draft.Ports, pbsHTTPS) {
+		t.Fatal("the named PBS port should start with no implicit allowance")
+	}
+	goTo(t, u, label)
+	press(u, "space")
+	if named() != 1 || !slices.Contains(u.draft.Ports, pbsHTTPS) {
+		t.Fatal("Space should queue one TCP allowance under the PBS label")
+	}
+	press(u, "space")
+	if slices.Contains(u.draft.Ports, pbsHTTPS) {
+		t.Fatal("a second Space should remove the queued allowance")
+	}
+
+	u.view.Firewall.Ports = append([]port{pbsHTTPS}, u.view.Firewall.Ports...)
+	u.draft.Ports = slices.Clone(u.view.Firewall.Ports)
+	goTo(t, u, label)
+	press(u, "space", "space")
+	if !slices.Equal(u.draft.Ports, u.view.Firewall.Ports) {
+		t.Fatal("two toggles should preserve the saved port order")
+	}
+}
+
 func TestEveryLevelReachableWithArrowsEnterAndEsc(t *testing.T) {
 	u := testUI()
 	saved := u.draft
