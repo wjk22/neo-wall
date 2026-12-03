@@ -134,7 +134,7 @@ func TestSelectedPortKeepsVerdictColor(t *testing.T) {
 }
 
 func reviewForward(protocol string, number uint16, target string) portForward {
-	return portForward{port{protocol, number}, netip.MustParseAddrPort(target)}
+	return portForward{Listen: port{protocol, number}, Target: netip.MustParseAddrPort(target)}
 }
 
 func TestForwardRestrictions(t *testing.T) {
@@ -156,6 +156,7 @@ func TestForwardRestrictions(t *testing.T) {
 		}
 	}
 	nat.Forwards = []portForward{ok}
+	nat.Forwards[0].Off = true
 	nat.Ports = []port{{"tcp", 2222}}
 	if err := nat.validate(); err == nil || !strings.Contains(err.Error(), "open port") {
 		t.Fatalf("forward collision with an open port: %v", err)
@@ -174,6 +175,58 @@ func TestForwardRestrictions(t *testing.T) {
 	docker[0].Ports[0].Type = "udp"
 	if err := nat.checkForwardBindings([]uint16{22}, docker); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestForwardSwitchProposalAndLegacyConfig(t *testing.T) {
+	const old = `# nwall {"Deny":true,"SSH":true,"Ping":true,"SSHPort":22,"Forwards":[{"Listen":{"Protocol":"tcp","Number":3389},"Target":"192.168.1.20:3389"}],"NAT":{"LAN":"lan0","WAN":"wan0"}}` + "\n"
+	_, current, _, err := splitConfig(sealBlock(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := current.Forwards[0]
+	if legacy.Off || legacy.name() != "192.168.1.20:3389" {
+		t.Fatalf("old forward did not default to on with a target name: %+v", legacy)
+	}
+	current.Forwards[0].Name = "Maverick RDP"
+	off, err := commandProposal("forward", []string{"maverick rdp", "off"}, current, nil, relayView{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled := off.Firewall.Forwards[0]
+	if !disabled.Off || disabled.name() != "Maverick RDP" || disabled.Target != legacy.Target || current.Forwards[0].Off {
+		t.Fatalf("off changed the wrong settings: draft %+v, saved %+v", disabled, current.Forwards)
+	}
+	block, err := managed(off.Firewall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(block), "chain prerouting") || strings.Contains(string(block), "ct original proto-dst 3389") {
+		t.Fatalf("disabled forward was rendered: %s", block)
+	}
+	_, saved, _, err := splitConfig(block)
+	if err != nil || saved.Forwards[0] != disabled {
+		t.Fatalf("disabled forward did not persist: %+v, %v", saved, err)
+	}
+	on, err := commandProposal("forward", []string{"3389/tcp", "on"}, saved, nil, relayView{})
+	if err != nil || on.Firewall.Forwards[0] != current.Forwards[0] {
+		t.Fatalf("on did not restore the forward: %+v, %v", on.Firewall, err)
+	}
+	if p, err := commandProposal("forward", []string{"Maverick RDP", "on"}, current, nil, relayView{}); err != nil || p.Firewall != nil {
+		t.Fatalf("repeated switch started a trial: %+v, %v", p, err)
+	}
+	duplicate := reviewForward("udp", 3389, "192.168.1.20:3389")
+	duplicate.Name = "MAVERICK RDP"
+	saved.Forwards = append(saved.Forwards, duplicate)
+	if err := saved.validate(); err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("duplicate name allowed next to a disabled forward: %v", err)
+	}
+	saved.Forwards[0].Name, saved.Forwards[1].Name = "", ""
+	if err := saved.validate(); err != nil {
+		t.Fatalf("legacy forwards may share a destination: %v", err)
+	}
+	if _, err := findForward(saved.Forwards, legacy.name()); err == nil || !strings.Contains(err.Error(), "multiple") {
+		t.Fatalf("ambiguous legacy name allowed: %v", err)
 	}
 }
 

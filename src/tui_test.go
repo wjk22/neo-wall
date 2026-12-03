@@ -281,10 +281,27 @@ func TestChangesCountMatchesPreview(t *testing.T) {
 	}
 	goTo(t, u, "Add port forward")
 	press(u, "enter")
-	u.Update(tea.PasteMsg{Content: "8080/tcp 192.168.50.9:80"})
+	u.Update(tea.PasteMsg{Content: "8080/tcp 192.168.50.9:80 Web server"})
 	press(u, "enter")
-	goTo(t, u, "Port forward")
+	goTo(t, u, "Web server")
+	on := u.draft.Forwards[0]
+	u.view.Firewall.Forwards = []portForward{on}
 	press(u, "space")
+	if n := u.draftChanges(); n != 1 || !u.draft.Forwards[0].Off || !strings.Contains(top(), "1 change") {
+		t.Fatalf("disabling a forward counts %d: %+v", n, u.draft.Forwards)
+	}
+	r := u.screen().rows[u.screen().sel]
+	if r.Palette != "dim" || !strings.Contains(rowText(r), "off") {
+		t.Fatalf("disabled forward row: %+v", r)
+	}
+	press(u, "space")
+	if n := u.draftChanges(); n != 0 || u.draft.Forwards[0] != on {
+		t.Fatalf("re-enabling the forward counts %d: %+v", n, u.draft.Forwards)
+	}
+	u.view.Firewall.Forwards = nil
+	press(u, "enter")
+	goTo(t, u, "Remove this forward")
+	press(u, "enter")
 	if n := u.draftChanges(); n != 0 {
 		t.Fatalf("adding and removing a forward counts %d", n)
 	}

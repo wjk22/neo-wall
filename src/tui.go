@@ -626,7 +626,7 @@ func (u *ui) listAction(r row, key string) tea.Cmd {
 		case !opens && r.ID == "port":
 			u.draft.Ports = without(u.draft.Ports, r.Index)
 		case !opens:
-			u.draft.Forwards = without(u.draft.Forwards, r.Index)
+			u.draft.Forwards[r.Index].Off = !u.draft.Forwards[r.Index].Off
 		case r.ID == "port":
 			u.push(level{kind: "open-port", index: r.Index, sel: -1})
 		default:
@@ -761,7 +761,7 @@ func (u *ui) levelAction(r row, enter bool) tea.Cmd {
 		return nil
 	case r.ID == "forward-edit":
 		f := u.draft.Forwards[r.Index]
-		u.edit(row{ID: "forward", Index: r.Index}, f.Listen.String()+" "+f.Target.String())
+		u.edit(row{ID: "forward", Index: r.Index}, strings.TrimSpace(f.Listen.String()+" "+f.Target.String()+" "+f.Name))
 		return nil
 	case r.ID == "sshd-port":
 		u.edit(row{ID: "sshd-port"}, "")
@@ -894,27 +894,39 @@ func (u *ui) finishEdit() error {
 			u.draft.Ports[index] = p
 		}
 	case "forward":
-		fields := strings.Fields(value)
-		if len(fields) != 2 {
-			return fmt.Errorf("enter a listening port followed by a destination address:port")
+		listen, rest, found := strings.Cut(value, " ")
+		if !found {
+			return fmt.Errorf("enter a listening port, a destination address:port and an optional name")
 		}
-		p, err := parsePort(fields[0])
+		p, err := parsePort(listen)
 		if err != nil {
 			return err
 		}
-		target, err := netip.ParseAddrPort(fields[1])
+		destination, name, _ := strings.Cut(strings.TrimSpace(rest), " ")
+		target, err := netip.ParseAddrPort(destination)
 		if err != nil || target.Port() == 0 || !target.Addr().Is4() || !target.Addr().IsGlobalUnicast() {
 			return fmt.Errorf("enter a unicast IPv4 destination address and port")
 		}
+		name = strings.TrimSpace(name)
+		if err := validateForwardName(name); err != nil {
+			return err
+		}
 		for i, old := range u.draft.Forwards {
-			if i != index && old.Listen == p {
+			if i == index {
+				continue
+			}
+			if old.Listen == p {
 				return fmt.Errorf("%s already has a port forward", p)
 			}
+			if name != "" && strings.EqualFold(name, old.Name) {
+				return fmt.Errorf("port forward name %q is already in use", name)
+			}
 		}
-		f := portForward{p, target}
+		f := portForward{Listen: p, Target: target, Name: name}
 		if index < 0 {
 			u.draft.Forwards = append(u.draft.Forwards, f)
 		} else {
+			f.Off = u.draft.Forwards[index].Off
 			u.draft.Forwards[index] = f
 		}
 	}
@@ -1177,8 +1189,16 @@ func (u *ui) firewallRows() []row {
 	}
 	rows = append(rows, action("port", "Add open port…", ""))
 	for i, f := range d.Forwards {
-		rows = append(rows, setting("forward", "Port forward", f.Listen.String()+" → "+f.Target.String(),
-			changed(func(s firewall) bool { return slices.Contains(s.Forwards, f) }), i))
+		r := row{ID: "forward", Index: i, Cells: []cell{
+			{text: terminalText(f.name()), width: min(40, max(24, u.width-56))},
+			{text: f.Listen.String() + " → " + f.Target.String(), width: 34},
+			{text: onOff(!f.Off), width: 3},
+			{text: changed(func(s firewall) bool { return slices.Contains(s.Forwards, f) }), palette: "accent"},
+		}}
+		if f.Off {
+			r.Palette = "dim"
+		}
+		rows = append(rows, r)
 	}
 	rows = append(rows, action("forward", "Add port forward…", ""))
 	rows = append(rows, action("lock", "Lock the firewall…", "block inbound until init or reboot"))
@@ -1583,7 +1603,7 @@ func (u *ui) levelScreen(l level) screen {
 	case "edit":
 		labels := map[string]string{
 			"ssh-port": "SSH port", "ssh-source": "SSH source (blank for any source)",
-			"port": "Open port (443 or 443/udp)", "forward": "Forward (8443/tcp 192.0.2.10:443)",
+			"port": "Open port (443 or 443/udp)", "forward": "Forward (8443/tcp 192.0.2.10:443 Web server)",
 			"sshd-port": "New SSH port", "duo-integration": "Duo integration key",
 			"duo-secret": "Duo secret key", "duo-host": "Duo API hostname",
 			"pve-port": u.field.Key + " · Open port (443 or 443/udp)",
@@ -1631,7 +1651,7 @@ func (u *ui) levelScreen(l level) screen {
 		"← in a list goes up to the tab bar, where ← → change the tab and ↓ or Enter go back into the list.",
 		"Shift ← → or Tab and Shift+Tab switch tabs from anywhere.",
 		"Enter changes or toggles the line. → only opens; Esc never changes anything.",
-		"Shortcuts: Space toggles a switch or removes an open port or forward.",
+		"Shortcuts: Space toggles switches and port forwards, or removes an open port.",
 		"fail2ban: Space toggles a jail. u unbans the selected address immediately.",
 		"v opens the change preview from any tab and level; a applies it from there.",
 		"o open port · l lock · c confirm · r refresh · ? keys · q quit",
@@ -1667,7 +1687,7 @@ func (u *ui) itemScreen(l level) screen {
 	}
 	if l.kind == "forward-item" && l.index < len(u.draft.Forwards) {
 		f := u.draft.Forwards[l.index]
-		return screen{title: "Port forward " + f.Listen.String() + " → " + f.Target.String(), rows: []row{
+		return screen{title: f.description(), rows: []row{
 			{ID: "forward-edit", Index: l.index, Text: "Change this forward…"},
 			{ID: "forward-remove", Index: l.index, Text: "Remove this forward"}}, keys: keys}
 	}
@@ -1740,21 +1760,8 @@ func diffRows(diff string) []row {
 	return rows
 }
 
-// live is the firewall that runs now: the one a pending apply is trying,
-// otherwise the saved one. The boot file only changes on confirmation.
 func (u *ui) live() *firewall {
-	if u.trying() {
-		// A trial without the file, or a file without an nwall block, as when
-		// History restores the original, means no nwall rules.
-		after := u.view.Pending.After[configPath]
-		if !after.Present {
-			return nil
-		}
-		if _, f, _, err := splitConfig(after.Data); err == nil {
-			return f
-		}
-	}
-	return u.view.Firewall
+	return u.view.liveFirewall()
 }
 
 // trying is true while an apply that changes the firewall waits for
@@ -1838,7 +1845,7 @@ func (u *ui) path() string {
 		case "forward-item":
 			name = "forward"
 			if l.index < len(u.draft.Forwards) {
-				name = u.draft.Forwards[l.index].Listen.String()
+				name = terminalText(u.draft.Forwards[l.index].name())
 			}
 		case "history":
 			name = l.key

@@ -26,6 +26,10 @@ History keeps the original boot file in `/etc/nwall/history/original`. Restoring
 
 The Ports tab shows what the host firewall can establish from its current rules. Upstream reachability is outside that view. Docker publishing can bypass host input rules. Port forwards require NAT and an IPv4 destination. An open port, SSH listener or Docker published port cannot also be forwarded. NAT refuses to enable while a foreign IPv4 forward chain defaults to dropping traffic.
 
+In the Firewall tab, enter a forward as `3389/tcp 192.168.1.20:3389 Maverick RDP`. Names are case-insensitively unique and may contain up to 40 characters from `A–Z`, `a–z`, `0–9`, spaces, `-`, `_` and `.`. An unnamed forward uses its destination as its display name. Existing forwards stay enabled when loaded. Space stages an on/off change, and the forward's Enter menu lets you edit or remove it. An off forward keeps its listen port reserved and stops accepting new forwarded connections.
+
+Use `sudo nwall forward "Maverick RDP" off` or `sudo nwall forward 3389/tcp on` for the same preview, confirmation and 60-second rollback from the command line. `nwall status` shows each forward and its state.
+
 ## SSH
 
 The SSH tab shows the listening ports, activation mode, login policy, and conflicting sshd settings with their file paths. Select a row to preview one change. Port moves keep both listeners available during the trial. Confirm from a new non-loopback SSH login on the new port within 60 seconds, even if you started the change from the console. A reboot during an SSH trial restores the previous SSH files before sshd starts.

@@ -35,6 +35,21 @@ type snapshot struct {
 	ConnError            string
 }
 
+// liveFirewall returns the firewall under trial or the saved one. The boot
+// file only changes on confirmation.
+func (v snapshot) liveFirewall() *firewall {
+	if v.Pending != nil && !v.Pending.KeepFirewall {
+		after := v.Pending.After[configPath]
+		if !after.Present {
+			return nil
+		}
+		if _, f, _, err := splitConfig(after.Data); err == nil {
+			return f
+		}
+	}
+	return v.Firewall
+}
+
 func inspect() (snapshot, error) {
 	var v snapshot
 	host, _ := os.Hostname()

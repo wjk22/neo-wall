@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -25,6 +26,8 @@ const usage = `Usage: nwall [command]
   nwall                 Open the firewall screen
   nwall status          Show active firewall and network state
   nwall open PORT       Open a port (PORT/tcp or PORT/udp)
+  nwall forward NAME off|on
+                        Switch a port forward (name or PORT/tcp or PORT/udp)
   nwall nat LAN WAN     Enable IPv4 NAT from LAN to WAN
   nwall ipv6 off|on     Change the kernel IPv6 setting
   nwall confirm         Confirm a pending apply
@@ -101,7 +104,7 @@ func dispatch(args []string) error {
 		}
 		fmt.Println(sshSessionText(login, sshErr))
 		return runCommand(command, login.ssh)
-	case "open", "nat", "ipv6":
+	case "open", "forward", "nat", "ipv6":
 		return planCommand(command, parameters, login)
 	default:
 		return fmt.Errorf("unknown command %q. See nwall --help", command)
@@ -171,6 +174,11 @@ func status(login loginSession, sshErr error) error {
 	if view.Pending != nil {
 		fmt.Printf("Apply pending · %ds remaining\n", remaining(view.Pending))
 	}
+	if f := view.liveFirewall(); f != nil {
+		for _, forward := range f.Forwards {
+			fmt.Println("Port forward · " + forward.description())
+		}
+	}
 	if view.Ports.Docker != "" {
 		fmt.Println("Docker firewall mode:", view.Ports.Docker)
 	}
@@ -184,13 +192,13 @@ func status(login loginSession, sshErr error) error {
 	return nil
 }
 
-func readSavedFirewall() (*firewall, error) {
+func readSavedFirewall() (*firewall, savedFile, error) {
 	file, err := readFile(configPath)
 	if err != nil {
-		return nil, err
+		return nil, savedFile{}, err
 	}
 	_, f, _, err := splitConfig(file.Data)
-	return f, err
+	return f, file, err
 }
 
 func commandProposal(command string, args []string, saved *firewall, admin *sshSession, relay relayView) (plan, error) {
@@ -216,6 +224,21 @@ func commandProposal(command string, args []string, saved *firewall, admin *sshS
 			f.Ports = append(f.Ports, service)
 		}
 		p.Summary = "Open " + service.String()
+	case "forward":
+		if len(args) != 2 || args[1] != "off" && args[1] != "on" {
+			return plan{}, errors.New("usage: nwall forward NAME off|on")
+		}
+		i, err := findForward(f.Forwards, args[0])
+		if err != nil {
+			return plan{}, err
+		}
+		forward := &f.Forwards[i]
+		off := args[1] == "off"
+		if forward.Off == off {
+			return plan{Summary: fmt.Sprintf("Port forward %q (%s) is already %s.", forward.name(), forward.Listen, args[1])}, nil
+		}
+		forward.Off = off
+		p.Summary = fmt.Sprintf("Turn port forward %q (%s) %s", forward.name(), forward.Listen, args[1])
 	case "nat":
 		if len(args) != 2 {
 			return plan{}, errors.New("usage: nwall nat LAN WAN")
@@ -233,6 +256,27 @@ func commandProposal(command string, args []string, saved *firewall, admin *sshS
 	return p, nil
 }
 
+func findForward(forwards []portForward, name string) (int, error) {
+	match := -1
+	for i, forward := range forwards {
+		if strings.EqualFold(forward.name(), name) {
+			if match >= 0 {
+				return -1, fmt.Errorf("multiple port forwards use %q. Use the listen port and protocol", name)
+			}
+			match = i
+		}
+	}
+	if match >= 0 {
+		return match, nil
+	}
+	if p, err := parsePort(name); err == nil {
+		if i := slices.IndexFunc(forwards, func(f portForward) bool { return f.Listen == p }); i >= 0 {
+			return i, nil
+		}
+	}
+	return -1, fmt.Errorf("no port forward matches %q", name)
+}
+
 func writePlanPreview(w io.Writer, p plan) {
 	fmt.Fprintln(w, p.Summary)
 	if p.RelayWarning != "" {
@@ -244,7 +288,7 @@ func writePlanPreview(w io.Writer, p plan) {
 }
 
 func planCommand(command string, args []string, login loginSession) error {
-	saved, err := readSavedFirewall()
+	saved, config, err := readSavedFirewall()
 	if err != nil {
 		return err
 	}
@@ -260,6 +304,9 @@ func planCommand(command string, args []string, login loginSession) error {
 	p, err := newPlan(proposal.Firewall, proposal.IPv6, nil, proposal.Summary, login, relay)
 	if err != nil {
 		return err
+	}
+	if !reflect.DeepEqual(config, p.Before[configPath]) {
+		return errors.New("configuration changed while preparing the preview. Try again")
 	}
 	return runPlanCommand(p, login)
 }
@@ -491,9 +538,13 @@ func forwardsText(forwards []portForward) string {
 	}
 	var values []string
 	for _, f := range forwards {
-		values = append(values, f.Listen.String()+" → "+f.Target.String())
+		values = append(values, f.description())
 	}
 	return strings.Join(values, ", ")
+}
+
+func (f portForward) description() string {
+	return fmt.Sprintf("%s · %s → %s · %s", terminalText(f.name()), f.Listen, f.Target, onOff(!f.Off))
 }
 
 func configDiff(before, after []byte) string {

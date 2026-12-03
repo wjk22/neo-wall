@@ -153,7 +153,7 @@ func dispatchProxmox(platform hostPlatform, args []string) error {
 			}
 		}
 		return nil
-	case "nat", "ipv6", "flush", "init", "lock":
+	case "forward", "nat", "ipv6", "flush", "init", "lock":
 		return fmt.Errorf("nwall %s is unavailable in Proxmox mode", command)
 	case "open":
 		if len(args) != 2 {

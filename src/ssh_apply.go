@@ -233,7 +233,7 @@ func newSSHPlanForHost(request sshRequest, login loginSession, pve bool) (plan, 
 		change.NewCredential, change.credential = settings.Duo, creds
 	}
 	if request.Port != 0 && !pve {
-		saved, err := readSavedFirewall()
+		saved, _, err := readSavedFirewall()
 		if err != nil {
 			return p, err
 		}

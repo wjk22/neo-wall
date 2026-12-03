@@ -28,7 +28,7 @@ func TestManagedConfigAndOriginal(t *testing.T) {
 	f := defaults(22)
 	f.SSHSource = netip.MustParsePrefix("192.0.2.0/24")
 	f.Ports = []port{{"tcp", 443}}
-	f.Forwards = []portForward{{port{"tcp", 8443}, netip.MustParseAddrPort("192.0.2.10:443")}}
+	f.Forwards = []portForward{{Listen: port{"tcp", 8443}, Target: netip.MustParseAddrPort("192.0.2.10:443")}}
 	f.NAT = natPair{"lan0", "wan0"}
 	block, err := managed(&f)
 	if err != nil {
@@ -151,8 +151,9 @@ func TestNamespaceRules(t *testing.T) {
 	f := defaults(22)
 	f.Ports = []port{{"tcp", 443}, {"udp", 1234}}
 	f.Forwards = []portForward{
-		{port{"tcp", 8443}, netip.MustParseAddrPort("192.0.2.10:443")},
-		{port{"udp", 5343}, netip.MustParseAddrPort("192.0.2.11:443")},
+		{Listen: port{"tcp", 8443}, Target: netip.MustParseAddrPort("192.0.2.10:443"), Name: "HTTPS - lab_1.2"},
+		{Listen: port{"udp", 5343}, Target: netip.MustParseAddrPort("192.0.2.11:443")},
+		{Listen: port{"udp", 5344}, Target: netip.MustParseAddrPort("192.0.2.11:443"), Name: "Disabled", Off: true},
 	}
 	f.NAT = natPair{"lan0", "wan0"}
 	dir := t.TempDir()
@@ -205,10 +206,13 @@ func TestNamespaceRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("isolated reload: %v\n%s", err, out)
 	}
-	for _, rule := range []string{"ct original proto-dst 8443 accept", "ct state new drop", "masquerade"} {
+	for _, rule := range []string{"ct original proto-dst 8443 accept", "ct original proto-dst 5343 accept", "ct state new drop", "masquerade"} {
 		if !bytes.Contains(out, []byte(rule)) {
 			t.Fatalf("missing NAT rule %q: %s", rule, out)
 		}
+	}
+	if bytes.Count(out, []byte(`comment "HTTPS - lab_1.2"`)) != 2 || bytes.Contains(out, []byte("5344")) {
+		t.Fatalf("wrong rules for enabled and disabled forwards: %s", out)
 	}
 }
 

@@ -28,6 +28,23 @@ func (p port) String() string { return fmt.Sprintf("%d/%s", p.Number, p.Protocol
 type portForward struct {
 	Listen port
 	Target netip.AddrPort
+	Name   string `json:",omitempty"`
+	Off    bool   `json:",omitempty"`
+}
+
+func (f portForward) name() string {
+	if f.Name == "" {
+		return f.Target.String()
+	}
+	return f.Name
+}
+
+func validateForwardName(name string) error {
+	const allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_."
+	if len(name) > 40 || strings.TrimSpace(name) != name || strings.Trim(name, allowed) != "" {
+		return errors.New("use up to 40 characters for the forward name: A–Z, a–z, 0–9, spaces, hyphens, underscores and periods")
+	}
+	return nil
 }
 
 type natPair struct{ LAN, WAN string }
@@ -104,6 +121,7 @@ func (f firewall) validateWithSSH(sshPorts []uint16) error {
 	if len(f.Forwards) > 0 && !f.natEnabled() {
 		return errors.New("enable NAT before adding port forwards")
 	}
+	names := make(map[string]bool)
 	for _, forward := range f.Forwards {
 		address := forward.Target.Addr()
 		if !validPort(forward.Listen) || !address.Is4() || !address.IsGlobalUnicast() || forward.Target.Port() == 0 {
@@ -115,6 +133,16 @@ func (f firewall) validateWithSSH(sshPorts []uint16) error {
 		seen[forward.Listen] = true
 		if f.SSH && forward.Listen == (port{"tcp", f.SSHPort}) {
 			return fmt.Errorf("port forward %s conflicts with the configured SSH allowance", forward.Listen)
+		}
+		if err := validateForwardName(forward.Name); err != nil {
+			return fmt.Errorf("port forward %s: %w", forward.Listen, err)
+		}
+		if forward.Name != "" {
+			name := strings.ToLower(forward.Name)
+			if names[name] {
+				return fmt.Errorf("port forward name %q is already in use", forward.Name)
+			}
+			names[name] = true
 		}
 	}
 	bindings := make(map[dockerBinding]bool)
@@ -140,7 +168,7 @@ func (f firewall) dockerBlockConflict(binding dockerBinding, sshPorts []uint16) 
 		return "the configured SSH allowance"
 	case slices.Contains(f.Ports, p):
 		return "open port " + p.String()
-	case binding.Host.Addr().Is4() && f.forwardTarget(p).IsValid():
+	case binding.Host.Addr().Is4() && slices.ContainsFunc(f.Forwards, func(forward portForward) bool { return forward.Listen == p }):
 		return "port forward " + p.String()
 	}
 	for _, relay := range f.Relay {
@@ -199,7 +227,7 @@ func (f firewall) touchesSSH(previous firewall, sshPorts []uint16) bool {
 
 func (f firewall) forwardTarget(p port) netip.AddrPort {
 	for _, forward := range f.Forwards {
-		if forward.Listen == p {
+		if forward.Listen == p && !forward.Off {
 			return forward.Target
 		}
 	}
@@ -281,24 +309,29 @@ func (f firewall) render(peer *sshSession, additionalSSHPorts ...uint16) string 
 		b.WriteString("\t}\n")
 	}
 
+	var enabledForwards []portForward
 	if f.natEnabled() {
 		fmt.Fprintf(&b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
 		fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 iifname %q oifname %q ct state established,related accept\n", f.NAT.WAN, f.NAT.LAN)
 		for _, forward := range f.Forwards {
-			fmt.Fprintf(&b, "\t\tiifname %q oifname %q ct status dnat ip daddr %s %s dport %d ct original proto-dst %d accept\n",
+			if forward.Off {
+				continue
+			}
+			enabledForwards = append(enabledForwards, forward)
+			fmt.Fprintf(&b, "\t\tiifname %q oifname %q ct status dnat ip daddr %s %s dport %d ct original proto-dst %d accept comment %q\n",
 				f.NAT.WAN, f.NAT.LAN, forward.Target.Addr(),
-				forward.Listen.Protocol, forward.Target.Port(), forward.Listen.Number)
+				forward.Listen.Protocol, forward.Target.Port(), forward.Listen.Number, forward.name())
 		}
 		fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 iifname %q oifname %q ct state new drop\n", f.NAT.WAN, f.NAT.LAN)
 		b.WriteString("\t}\n")
 		fmt.Fprintf(&b, "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"+
 			"\t\tmeta nfproto ipv4 iifname %q oifname %q masquerade\n\t}\n", f.NAT.LAN, f.NAT.WAN)
 	}
-	if len(f.Forwards) > 0 {
+	if len(enabledForwards) > 0 {
 		b.WriteString("\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat + 5; policy accept;\n")
-		for _, forward := range f.Forwards {
-			fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 fib daddr type local %s dport %d counter dnat ip to %s\n",
-				forward.Listen.Protocol, forward.Listen.Number, forward.Target)
+		for _, forward := range enabledForwards {
+			fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 fib daddr type local %s dport %d counter dnat ip to %s comment %q\n",
+				forward.Listen.Protocol, forward.Listen.Number, forward.Target, forward.name())
 		}
 		b.WriteString("\t}\n")
 	}

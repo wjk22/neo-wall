@@ -221,7 +221,7 @@ func TestDockerBlockRejectsConflictingHostRules(t *testing.T) {
 			}
 			f.Relay = nil
 			f.NAT = natPair{"lan0", "wan0"}
-			f.Forwards = []portForward{{service, netip.MustParseAddrPort("192.0.2.2:443")}}
+			f.Forwards = []portForward{{Listen: service, Target: netip.MustParseAddrPort("192.0.2.2:443")}}
 			err := f.validate()
 			if addr.Is4() && (err == nil || !strings.Contains(err.Error(), "port forward 14223/tcp")) ||
 				addr.Is6() && err != nil {
